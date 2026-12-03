@@ -43,6 +43,10 @@
 
 推送、备份和快照导出前会检查已知凭据及常见密钥格式；恢复旧快照仍然允许，其后的外发同步会重新检查。Zstandard 数据会先在大小、窗口和帧数限制内解压并检查，需 Node 22.15+（或 23.8+）；其他二进制仍拒绝。会话日志可能包含真实凭据，扫描发现问题时不会自动上传或删除。此检查是启发式的，可能误报、漏报，也不能消除检查后文件变化的竞争；检查到的二进制、无效 UTF-8、符号链接、敏感文件名及超过限制的内容会被阻止，但源数据复制阶段可能跳过符号链接，不应据此假设所有源文件均已检查。不要将它当作安全存储或泄露证明。凭据服务的存储保护取决于宿主环境；本插件不保证其加密或文件权限，WebDAV 密码仍可能明文保存在设置中。已存在的 Git 历史和旧备份不会被自动清除；若凭据已泄露，应撤销并更换，并另行审查历史与备份。
 
+### 部分 Git 同步与活跃会话
+
+Git 自动同步会保留触发敏感内容检查的本地文件，并保留远端原版本；结果标记为部分同步，不代表所有文件均已上传。为防止覆盖活跃会话，已存在的本地 session 不会被远端自动覆盖或删除：若两端内容不同，保留两边并标记待人工处理；这意味着已有 session 的远端更新不会自动合并。WebDAV、本地备份与快照上传仍整批检查，发现问题时整批拒绝。检查只是启发式，不保证发现所有秘密；请勿把保留结果视为安全证明。
+
 ## 安装
 
 ```bash
@@ -312,6 +316,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.4.17 | 0.1.7-rc.2 | Đồng bộ Git một phần khi guard phát hiện dữ liệu nghi vấn; giữ nguyên session đang hoạt động và báo xung đột thay vì ghi đè. Các session đã tồn tại không tự nhận bản cập nhật khác từ remote. Guard bỏ qua giá trị placeholder/tài liệu (`ghp_abcdef…`, `Bearer PLACEHOLDER`, `https://user:pass@`, `fictional-*`, `synthetic-*`, `*-test-*`), bỏ qua tên package `@scope/pkg-*`, và chỉ báo `secret-field` khi giá trị thực sự có dạng credential (≥20 ký tự, không khoảng trắng, không phải biểu thức code); PEM nằm trong ngữ cảnh test được bỏ qua. Không mirror `__pycache__`/`.pytest_cache`/`node_modules` trong skills (file `.pyc` binary từng làm chặn cả lần sync) và ghi log auto-repair ra `~/.dsh/dsh-sync/autofix.log`. |
 | 0.4.16 | 0.1.7-rc.2 | Kiểm tra nội dung zstd có giới hạn trước khi xuất, bao gồm JSONL và các frame nối tiếp; vẫn chặn bí mật hoặc dữ liệu không kiểm tra được. Yêu cầu Node 22.15+ hoặc 23.8+. |
 | 0.4.15 | 0.1.7-rc.2 | Thêm chế độ tham chiếu credential, kiểm tra heuristic trước khi xuất dữ liệu, sửa đồng bộ nhánh local và bổ sung kiểm thử bảo mật. Không tự xóa bí mật đã có trong lịch sử hoặc backup. |
 | 0.4.14 | 0.1.7-rc.2 | **Tự động kích hoạt Auto-Repair Tool**: Sau mỗi lần đồng bộ kéo thay đổi mới về (`runPull` / `reconcileRemote`), plugin tự động kích hoạt ngầm `python fix-dsh-agy.py` từ thư mục skills. Giúp các máy tính khác tự động cập nhật dependency (pnpm install), tự động sửa model Hydrogen và vá workspace ngay khi nhận thay đổi từ remote mà không cần chạy tay. |

@@ -79,6 +79,7 @@ window.__ModuleLoader__.load({
       syncNow: '立即同步',
       syncing: '同步中，可能需要一分钟…',
       syncDone: '同步完成',
+      syncPartial: '部分同步：疑似敏感文件保留在本机，未上传',
       syncFailed: '同步失败',
       save: '保存',
       saved: '设置已保存',
@@ -232,6 +233,7 @@ window.__ModuleLoader__.load({
       syncNow: 'Sync now',
       syncing: 'Syncing, may take a minute…',
       syncDone: 'Sync complete',
+      syncPartial: 'Partial sync: potentially sensitive files remain local and were not uploaded',
       syncFailed: 'Sync failed',
       save: 'Save',
       saved: 'Settings saved',
@@ -918,7 +920,8 @@ window.__ModuleLoader__.load({
           if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status)
           const failure = d.pushError || d.pullError || d.reconcileError || d.backup?.error || Object.values(d.backup || {}).find(x => x && x.ok === false)?.error
           if (failure) throw new Error(failure)
-          onToast(t('syncDone'), 2600)
+          if (d.push?.partial) onToast(t('syncPartial') + ` (${d.push.heldCount})`, 6000)
+          else onToast(t('syncDone'), 2600)
         } catch (e) { onToast(t('syncFailed') + ': ' + e.message, 4000) }
         finally { setBusy(false); refresh() }
       }

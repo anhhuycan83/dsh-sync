@@ -19,6 +19,32 @@ import { execFile } from 'node:child_process'
 const require = createRequire(import.meta.url)
 const I = require('../src/index.js').__internals
 
+test('strict snapshot follows skill directory junctions and rejects symlink swaps', async () => {
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'dsh-strict-links-'))
+  try {
+    const source = join(dir, 'agents'), target = join(dir, 'actual'), shadow = join(dir, 'shadow')
+    await fsp.mkdir(source); await fsp.mkdir(target); await fsp.writeFile(join(target, 'SKILL.md'), 'safe skill\n')
+    try { await fsp.symlink(target, join(source, 'linked'), process.platform === 'win32' ? 'junction' : 'dir') }
+    catch (error) { if (error.code === 'EPERM' || error.code === 'EACCES') return; throw error }
+    const spec = I.syncSpec({ syncSkills: true }, { agentsSkills: source }, 'm')
+    await I.mirrorLiveToShadow(spec, shadow, true)
+    assert.equal(await fsp.readFile(join(shadow, 'skills/agents/linked/SKILL.md'), 'utf8'), 'safe skill\n')
+    const live = join(dir, 'live'), out = join(dir, 'outside.txt'), dest = join(dir, 'dest')
+    await fsp.mkdir(live); await fsp.writeFile(join(live, 'log.jsonl'), 'before'); await fsp.writeFile(out, 'outside')
+    const original = fsp.open
+    fsp.open = async (file, ...args) => {
+      if (String(file) === join(live, 'log.jsonl')) {
+        await fsp.rm(file); await fsp.symlink(out, file, 'file')
+      }
+      return original(file, ...args)
+    }
+    try { await assert.rejects(I.mirrorLiveToShadow(I.syncSpec({ syncSessions: true }, { sessions: live }, 'm'), dest, true)) }
+    finally { fsp.open = original }
+    await assert.rejects(fsp.readFile(join(dest, 'backup/m/sessions/log.jsonl')))
+  } finally { await fsp.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+})
+
+
 const sh = (args, cwd) => new Promise((res, rej) => {
   execFile('git', args, { cwd }, (e, o, er) => e ? rej(new Error(`${args.join(' ')}: ${String(er || e.message).slice(-200)}`)) : res(String(o)))
 })
@@ -815,7 +841,7 @@ test('promoteSnapshotToCloud: bare remote gets snapshot tree on pushed branch', 
     await I.ensureShadowRepo('git', { repoUrl: bareRepo, branch: 'main', gitBinary: 'git', token: '' }, repoDir)
     const opts = { repoDir, instanceId: state.instanceId, state, logger: { warn: () => {} }, exportGuardOptions: { knownSecrets: [] } }
     const before = (await sh(['rev-parse', 'HEAD'], repoDir)).trim()
-    await fsp.writeFile(join(srcDir, 'settings', 'settings.yaml'), 'token: old-fake-secret\n')
+    await fsp.writeFile(join(srcDir, 'settings', 'settings.yaml'), 'token: Zq7Lm2Rt9Wb4Yc6Np1Kd\n')
     await assert.rejects(I.promoteSnapshotToCloud('git', eff, opts, 'manual-v1', srcDir), e => e.code === 'DSH_SYNC_EXPORT_BLOCKED')
     assert.equal((await sh(['rev-parse', 'HEAD'], repoDir)).trim(), before)
     assert.equal((await sh(['status', '--porcelain'], repoDir)).trim(), '')

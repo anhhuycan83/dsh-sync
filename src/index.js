@@ -44,6 +44,8 @@ const { createWebdavClient } = require('./webdav.js')
 const { localMirrorSwap } = require('./backup.js')
 const { resolveToken, validateTokenPatch } = require('./token.js')
 const { assertSafeExportBytes, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError } = require('./export-secret-guard.js')
+const { safeSessionWrite } = require('./safe-session-write.js')
+const { safeHold } = require('./safe-sync-hold.js')
 // settings 服务要求 schemastery schema（可调用 + toJSON；zod 不兼容，register 会抛错被吞）。
 // 宿主沙箱内解析打包依赖可能抛 ERR_INTERNAL_ASSERTION（.pnpm 软链），因此按候选次序
 // 找一个真正可用的副本：插件自身依赖 → dsh 全局安装 → 宿主进程里已加载的副本 →
@@ -232,6 +234,10 @@ const DEFAULT_SYNC_SETTINGS = {
 }
 
 const STRATEGY_VALUES = ['backup', 'union', 'remote', 'local']
+
+// Machine-local build caches that must never be exported: they are binary
+// (the export guard rejects them) and regenerated per machine anyway.
+const SKILL_CACHE_DIRS = new Set(['__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules', '.venv', '.tox'])
 
 // ── 0.1.7 settings 接线 ──────────────────────────────────────────────────
 // settings 服务不再支持 ctx.settings.register：改为模块顶层导出 volatile
@@ -775,12 +781,14 @@ function syncSpec(eff, roots = defaultRoots(), instanceId = 'instance') {
   if (eff.syncSkills) groups.push({
     name: 'skills', strategy: skillsStrategy,
     sources: [
-      { from: roots.dshSkills, to: skillsStrategy === 'backup' ? backup('skills/dsh') : 'skills/dsh' },
+      // Build caches are machine-local artefacts: __pycache__/*.pyc is binary, so the
+      // export guard rejects it (binary-not-inspected) and blocks the whole push.
+      { from: roots.dshSkills, to: skillsStrategy === 'backup' ? backup('skills/dsh') : 'skills/dsh', excludeDirs: SKILL_CACHE_DIRS },
       // 软链解引用成实文件：跨机不能指望同一个 link target 存在
-      { from: roots.agentsSkills, to: skillsStrategy === 'backup' ? backup('skills/agents') : 'skills/agents', followSymlinks: true },
+      { from: roots.agentsSkills, to: skillsStrategy === 'backup' ? backup('skills/agents') : 'skills/agents', followSymlinks: true, excludeDirs: SKILL_CACHE_DIRS },
       // ~/agents/skills（无点）：云上用 agents-home 与 skills/agents 区分；
       // skills/agents-home 与 skills/agents 无前缀包含关系，resolveLivePath 不会串
-      { from: roots.homeAgentsSkills, to: skillsStrategy === 'backup' ? backup('skills/agents-home') : 'skills/agents-home', followSymlinks: true },
+      { from: roots.homeAgentsSkills, to: skillsStrategy === 'backup' ? backup('skills/agents-home') : 'skills/agents-home', followSymlinks: true, excludeDirs: SKILL_CACHE_DIRS },
       { from: roots.agentsLock, to: skillsStrategy === 'backup' ? backup('skills/.skill-lock.json') : 'skills/.skill-lock.json', file: true },
     ],
   })
@@ -819,41 +827,88 @@ function strategyForPath(spec, shadowRel) {
   return undefined
 }
 
+async function copyStableFile(from, to, followSymlinks = false) {
+  let handle
+  const same = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs
+  try {
+    const initial = await fsP.lstat(from)
+    if (!followSymlinks && initial.isSymbolicLink()) throw new Error('link')
+    handle = await fsP.open(from, fsSync.constants.O_RDONLY | (!followSymlinks ? (fsSync.constants.O_NOFOLLOW || 0) : 0))
+    const before = await handle.stat()
+    if (!followSymlinks && !same(initial, before)) throw new Error('changed')
+    if (!before.isFile() || before.size > 16 * 1024 * 1024) throw new Error('size')
+    const data = await handle.readFile()
+    const after = await handle.stat()
+    const currentLink = await fsP.lstat(from)
+    if (!followSymlinks && currentLink.isSymbolicLink()) throw new Error('link')
+    const current = followSymlinks ? await fsP.stat(from) : currentLink
+    if (data.length !== before.size || !same(before, after) || !same(after, current)) throw new Error('changed')
+    await atomicWriteFile(to, data)
+  } catch { throw new Error('Source snapshot unavailable or changed') }
+  finally { if (handle) await handle.close().catch(() => {}) }
+}
+
 async function copyTree(from, to, opts) {
-  const { includeFiles, excludeDirs, excludeNames, followSymlinks } = opts || {}
+  const { includeFiles, excludeDirs, excludeNames, followSymlinks, strict } = opts || {}
+  const ancestors = opts?.ancestors || new Set()
+  let real
+  if (strict) {
+    try { real = await fsP.realpath(from) } catch { throw new Error('Source snapshot unavailable') }
+    if (ancestors.has(real)) throw new Error('Source snapshot cycle')
+  }
+  const nextAncestors = new Set(ancestors)
+  if (real) nextAncestors.add(real)
   await fsP.mkdir(to, { recursive: true })
   let entries
-  try { entries = await fsP.readdir(from, { withFileTypes: true }) } catch { return }
+  try { entries = await fsP.readdir(from, { withFileTypes: true }) } catch { if (strict) throw new Error('Source snapshot unavailable'); return }
   for (const ent of entries) {
     if (ent.name === '.git') continue
-    if (ent.isDirectory()) {
+    let isDirectory = ent.isDirectory()
+    if (strict && followSymlinks && ent.isSymbolicLink()) {
+      try { isDirectory = (await fsP.stat(join(from, ent.name))).isDirectory() }
+      catch { throw new Error('Source snapshot unavailable') }
+    }
+    if (isDirectory) {
       if (excludeDirs && excludeDirs.has(ent.name)) continue
-      await copyTree(join(from, ent.name), join(to, ent.name), opts)
+      await copyTree(join(from, ent.name), join(to, ent.name), { ...opts, ancestors: nextAncestors })
     } else {
       if (excludeNames && excludeNames.has(ent.name)) continue
       if (includeFiles && !includeFiles.has(ent.name)) continue
       let stat
-      try { stat = followSymlinks ? await fsP.stat(join(from, ent.name)) : ent } catch { continue }
+      try { stat = followSymlinks ? await fsP.stat(join(from, ent.name)) : ent } catch { if (strict) throw new Error('Source snapshot unavailable'); continue }
       if (!stat || !stat.isFile()) continue
-      try { await fsP.copyFile(join(from, ent.name), join(to, ent.name)) } catch {}
+      try {
+        if (strict) await copyStableFile(join(from, ent.name), join(to, ent.name), followSymlinks)
+        else await fsP.copyFile(join(from, ent.name), join(to, ent.name))
+      } catch { if (strict) throw new Error('Source snapshot unavailable') }
     }
   }
 }
 
 /** Push a live snapshot into the shadow tree (shadow = live after this). */
-async function mirrorLiveToShadow(spec, shadowDir) {
+async function mirrorLiveToShadow(spec, shadowDir, strict = false) {
   for (const group of spec) {
     for (const src of group.sources) {
+      // Some configured roots are intentionally optional. Only a root proven
+      // absent before traversal may be skipped; any later read/copy failure aborts.
+      if (strict) {
+        if (!src.from) continue
+        try { await fsP.lstat(src.from) }
+        catch (error) { if (error.code === 'ENOENT') continue; throw new Error('Source snapshot unavailable') }
+      }
       const target = join(shadowDir, src.to)
       if (src.file) {
         try {
           await fsP.access(src.from)
           await fsP.mkdir(join(target, '..'), { recursive: true })
-          await fsP.copyFile(src.from, target)
-        } catch { try { await fsP.unlink(target) } catch {} }
+          if (strict) await copyStableFile(src.from, target)
+          else await fsP.copyFile(src.from, target)
+        } catch { if (strict) throw new Error('Source snapshot unavailable'); try { await fsP.unlink(target) } catch {} }
       } else {
-        await fsP.rm(target, { recursive: true, force: true }).catch(() => {})
+        if (strict) await fsP.rm(target, { recursive: true, force: true })
+        else await fsP.rm(target, { recursive: true, force: true }).catch(() => {})
         await copyTree(src.from, target, {
+          strict,
           includeFiles: src.includeFiles,
           excludeDirs: src.excludeDirs,
           excludeNames: src.excludeNames,
@@ -996,7 +1051,7 @@ async function assertSafeNewGitHistory(binary, repoDir, excludeRef, options) {
   }
 }
 
-async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots, preserve, exportGuardOptions = {} }) {
+async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots, preserve, exportGuardOptions = {}, partialSafe = false }) {
   const authEnv = gitAuthEnv(eff)
   const git = (args) => gitExec(binary, args, repoDir)
   const gitRemote = (args) => gitExec(binary, args, repoDir, authEnv)
@@ -1016,13 +1071,18 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // Never reuse a stale FETCH_HEAD left by an earlier operation.
   const hasRemote = fetched && (await git(['rev-parse', '--verify', 'FETCH_HEAD']).then(() => true).catch(() => false))
   const remoteBase = hasRemote ? (await git(['rev-parse', '--verify', 'FETCH_HEAD'])).trim() : null
+  // Reconcile must see the same remote snapshot used for the full overlay.
+  // Otherwise a remote-only file arriving between the two fetches could be
+  // silently deleted or overwritten. Abort and retry the whole cycle instead.
+  if (partialSafe && hasRemote && state.lastSyncedCommit && state.lastSyncedCommit !== remoteBase) throw new Error('Remote changed after reconciliation; retry sync')
   const baseRef = hasRemote ? 'FETCH_HEAD' : 'HEAD'
   const branch = `sync/${instanceId}/${Date.now()}`
   // detach onto base so the working tree reflects the canonical baseline
-  await git(['checkout', '--detach', baseRef]).catch(() => {})
+  if (partialSafe && hasRemote) await git(['checkout', '--detach', baseRef])
+  else await git(['checkout', '--detach', baseRef]).catch(() => {})
   // 3. overlay live snapshot onto the baseline: shadow now = baseline + local deltas
   // remote（覆盖·远端为准）组本地是只读镜像：不推送本机版本
-  await mirrorLiveToShadow(spec.filter(g => g.strategy !== 'remote'), repoDir)
+  await mirrorLiveToShadow(spec.filter(g => g.strategy !== 'remote'), repoDir, partialSafe)
 
   if (firstJoin && hasRemote) {
     // 首次接入 = 并集加入。全量快照覆盖会把"远端有、本机没有"的文件当作本地删除
@@ -1053,7 +1113,17 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // 双方都改过的文件不随快照覆盖推送：恢复成远端版本，交给 AI 智能对齐/用户裁决。
   // 否则本分支永远基于 main tip、PR 恒可合并 = 对端改动被静默覆盖（真机实证）。
   for (const p of preserve || []) {
-    await git(['checkout', 'FETCH_HEAD', '--', p]).catch(() => {})
+    if (partialSafe) {
+      if (!remoteBase) throw new ExportSecretGuardError([{ code: 'read-error' }])
+      const entry = await git(['--literal-pathspecs', 'ls-tree', '-z', remoteBase, '--', p])
+      if (entry) await git(['--literal-pathspecs', 'checkout', remoteBase, '--', p])
+      else {
+        const target = resolve(repoDir, p)
+        const rel = relative(repoDir, target)
+        if (!rel || rel.startsWith('..' + sep) || rel === '..') throw new ExportSecretGuardError([{ code: 'read-error' }])
+        await fsP.rm(target, { force: true })
+      }
+    } else await git(['checkout', 'FETCH_HEAD', '--', p]).catch(() => {})
   }
 
   // 未合并/异常返回时把影子仓库 HEAD 与基线拉回远端 main：否则 HEAD 停在 sync 分支上，
@@ -1065,6 +1135,35 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     await git(['checkout', eff.branch]).catch(() => {})
     await git(['reset', '--hard', 'FETCH_HEAD']).catch(() => {})
     state.lastSyncedCommit = (await gitCurrentCommit(binary, repoDir)) || state.lastSyncedCommit
+  }
+
+  // In partial mode, do not infer a remote deletion from a local snapshot:
+  // a vanished or temporarily unreadable source must not remove remote data.
+  if (partialSafe && remoteBase) {
+    const deleted = await git(['diff', '--name-only', '--diff-filter=D', '-z', '--no-renames', remoteBase])
+    for (const p of deleted.split('\0').filter(Boolean)) await git(['--literal-pathspecs', 'checkout', remoteBase, '--', p])
+  }
+
+  // Optional partial mode scans shadow bytes before staging. Suspicious files
+  // remain local and their existing remote baseline is retained, never deleted.
+  let heldCount = 0
+  if (partialSafe) {
+    try {
+      const changedRaw = remoteBase ? await git(['diff', '--name-only', '--diff-filter=ACMRT', '-z', '--no-renames', remoteBase]) : ''
+      const untrackedRaw = await git(['ls-files', '--others', '--exclude-standard', '-z'])
+      const paths = [...new Set([...changedRaw.split('\0'), ...untrackedRaw.split('\0')].filter(Boolean))]
+      const held = await safeHold({ binary, repoDir, base: remoteBase, paths, options: exportGuardOptions })
+      heldCount = held.heldPaths.length
+    } catch (error) {
+      if (remoteBase) {
+        await git(['reset', '--hard', remoteBase])
+        await git(['clean', '-fd'])
+        await git(['checkout', '-B', eff.branch, remoteBase])
+      } else {
+        await git(['clean', '-fd'])
+      }
+      throw error
+    }
   }
 
   // 4. commit on a fresh branch
@@ -1082,7 +1181,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     } else {
       await git(['checkout', '--orphan', eff.branch]).catch(() => {})
     }
-    return { pushed: false, nothingToCommit: true }
+    return { pushed: false, nothingToCommit: true, partial: heldCount > 0, heldCount }
   }
   try {
     await assertSafeStagedFiles(binary, repoDir, exportGuardOptions)
@@ -1135,7 +1234,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     // Merely remembering its name leaves `main` stale after a detached push.
     await git(['checkout', '-B', eff.branch, 'HEAD'])
     advancedToMain = true
-    return { pushed: true, branch: eff.branch, settingsPreserved }
+    return { pushed: true, branch: eff.branch, settingsPreserved, partial: heldCount > 0, heldCount }
   }
 
   // Đối với GitCode/Gitee: đẩy nhánh sync tạm và tạo PR qua REST API
@@ -1151,13 +1250,13 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     const prRes = await createPullRequest(parsed.provider, eff.token, parsed.owner, parsed.repo, prBody)
     if (!prRes.ok) {
       // 409 = branch already has an open PR (idempotent retry); try to find it
-      if (prRes.status === 409) return { pushed: true, prConflict: true, message: '已有进行中的同步 PR' }
+      if (prRes.status === 409) return { pushed: true, prConflict: true, message: '已有进行中的同步 PR', partial: heldCount > 0, heldCount }
       // 不能 throw（issue#18 附带发现 B）：此时分支**已经推上去了**，throw 会让
       // state 丢掉分支名（lastPushedBranch 不落盘），远端留下一个没人认领的
       // sync/* 分支，下一轮再建新分支重演堆积。正常返回并带上分支名与原因。
       state.lastPushedBranch = branch
       return {
-        pushed: true, prCreated: false, prFailed: true, branch, settingsPreserved,
+        pushed: true, prCreated: false, prFailed: true, branch, settingsPreserved, partial: heldCount > 0, heldCount,
         reason: `分支已推送但创建 PR 失败（HTTP ${prRes.status}）：${prErrorMessage(prRes)}`,
       }
     }
@@ -1181,7 +1280,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
         // 重演「970+ 个 sync 分支」堆积。典型触发：仓库要求审查人员（Gitee 用
         // HTTP 405 表达「此 Pull Request 未通过设置的审查」这个业务拒绝）。
         return {
-          pushed: true, prConflict: true, prNumber, mergeRejected: true, settingsPreserved,
+          pushed: true, prConflict: true, prNumber, mergeRejected: true, settingsPreserved, partial: heldCount > 0, heldCount,
           reason: `PR #${prNumber} 已创建但合并被拒（HTTP ${mr.status}）：${prErrorMessage(mr)}`,
         }
       }
@@ -1194,10 +1293,10 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
       await git(['reset', '--hard', 'FETCH_HEAD']).catch(() => {})
       state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
       advancedToMain = true
-      return { pushed: true, merged: true, prNumber, settingsPreserved }
+      return { pushed: true, merged: true, prNumber, settingsPreserved, partial: heldCount > 0, heldCount }
     }
     // conflict → leave PR open; client shows the "AI 解决冲突" action button
-    return { pushed: true, prConflict: true, prNumber, conflict: true, settingsPreserved }
+    return { pushed: true, prConflict: true, prNumber, conflict: true, settingsPreserved, partial: heldCount > 0, heldCount }
   } finally {
     // 未推进到 main（409/冲突/抛错）→ 恢复基线，保证下一轮 diff 的基线可达
     if (!advancedToMain) await restoreBaseline()
@@ -1227,15 +1326,32 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   const syncBase = await resolveSyncBase(binary, repoDir, lastSynced, logger)
   const noCommonBase = syncBase === null
   const diffBase = syncBase || EMPTY_TREE_HASH
-  // files remote changed since the (corrected) baseline
-  let changedRaw = ''
-  try { changedRaw = await gitExec(binary, ['diff', '--name-only', diffBase, 'FETCH_HEAD'], repoDir) } catch {}
-  const changed = changedRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  // files remote changed since the (corrected) baseline; never treat a Git
+  // failure as an empty diff, which would silently advance the baseline.
+  const changedRaw = await gitExec(binary, ['diff', '--name-only', '-z', diffBase, 'FETCH_HEAD'], repoDir)
+  const changed = changedRaw.split('\0').filter(Boolean)
   let applied = 0, skipped = 0
   state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
   for (const p of changed) {
     const livePath = resolveLivePath(spec, p)
     if (!livePath) { skipped++; continue }
+    const sessionResult = await safeSessionWrite(spec, p, null)
+    if (sessionResult !== null) {
+      let remoteBuf = null
+      const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', 'FETCH_HEAD', '--', p], repoDir)
+      if (entry) remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir)
+      const written = remoteBuf === null ? sessionResult : await safeSessionWrite(spec, p, remoteBuf)
+      if (written.reason === 'io' || written.reason === 'invalid') throw new Error('Session could not be applied safely')
+      if (written.status === 'applied') { applied++; delete state.pendingBoth[p] }
+      else {
+        let local = null
+        try { local = await fsP.readFile(livePath) } catch {}
+        if (remoteBuf === null || local === null || Buffer.compare(remoteBuf, local) !== 0) state.pendingBoth[p] = state.pendingBoth[p] || diffBase
+        else delete state.pendingBoth[p]
+        skipped++
+      }
+      continue
+    }
     let liveBuf = null
     try { liveBuf = await fsP.readFile(livePath) } catch {}
     // 机器专属保护：本地已有的插件清单文件绝不被远端覆盖（同 reconcileRemote）
@@ -1243,7 +1359,8 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
     // 无共同基线：无法判断远端是否动过，本机已有文件保持不动（不覆盖、不挂账）
     if (noCommonBase && liveBuf !== null) { skipped++; continue }
     let remoteBuf = null
-    try { remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir) } catch { remoteBuf = null }
+    const remoteEntry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', 'FETCH_HEAD', '--', p], repoDir)
+    if (remoteEntry) remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir)
     if (remoteBuf === null) { skipped++; delete state.pendingBoth[p]; continue }   // 远端删除不镜像
     if (liveBuf !== null && Buffer.compare(liveBuf, remoteBuf) === 0) { delete state.pendingBoth[p]; continue }
     const fileBase = state.pendingBoth[p] || diffBase
@@ -1257,14 +1374,14 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
       continue
     }
     delete state.pendingBoth[p]
-    try {
-      await atomicWriteFile(livePath, remoteBuf)
-      applied++
-    } catch { skipped++ }
+    await atomicWriteFile(livePath, remoteBuf)
+    applied++
   }
   // 覆盖·远端为准的组：整组强制镜像（本地只读）——不在本轮变更集里的文件也要
   // 回归远端版本（本地乱改被冲掉、本地多出来的文件按远端为准删除）
   for (const group of spec.filter(g => g.strategy === 'remote')) {
+    // Session files are never force-mirrored: active logs can change while sync runs.
+    if (group.name === 'sessions') continue
     for (const src of group.sources) {
       const shadowDir = join(repoDir, src.to)
       const haveShadow = await fsP.access(shadowDir).then(() => true).catch(() => false)
@@ -1295,9 +1412,9 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
       }
     }
   }
-  // advance shadow baseline to the freshly-pulled main
-  await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
-  await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
+  // Only advance the baseline if the fetched tree was actually checked out.
+  await gitExec(binary, ['checkout', eff.branch], repoDir)
+  await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir)
   state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
   return { pulled: true, applied, skipped, changed: changed.length }
 }
@@ -1379,10 +1496,11 @@ async function resolveSyncBase(binary, repoDir, lastSynced, logger) {
 // 这个记账值同样失效，「远端改过该文件」的前提随之作废 → 用真共同祖先重新判定：修正后
 // 的基线里没动过该文件就销账（本机版本可以正常推送），真动过就把记账基线修正到共同
 // 祖先，冲突判定继续保留（保守：只在基线已不可达时才动记账值）。
-async function revalidatePendingBoth(binary, repoDir, state, logger) {
+async function revalidatePendingBoth(binary, repoDir, state, logger, preservePrefixes = []) {
   const cleared = []
   const pending = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
   for (const p of Object.keys(pending)) {
+    if (preservePrefixes.some(prefix => p === prefix || p.startsWith(prefix + '/'))) continue
     const recBase = pending[p]
     if (!recBase) continue
     const alive = await gitExec(binary, ['merge-base', '--is-ancestor', recBase, 'FETCH_HEAD'], repoDir)
@@ -1421,16 +1539,16 @@ async function reconcileRemote(binary, eff, { repoDir, state, logger, roots }) {
   const syncBase = await resolveSyncBase(binary, repoDir, prevSynced, logger)
   const noCommonBase = Boolean(prevSynced) && syncBase === null
   const diffBase = syncBase || EMPTY_TREE_HASH
-  let changedRaw = ''
-  try { changedRaw = await gitExec(binary, ['diff', '--name-only', diffBase, 'FETCH_HEAD'], repoDir) } catch {}
-  const changed = changedRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const changedRaw = await gitExec(binary, ['diff', '--name-only', '-z', diffBase, 'FETCH_HEAD'], repoDir)
+  const changed = changedRaw.split('\0').filter(Boolean)
   // 逐文件基线：bothModified 文件在解决前基线不能跟着 lastSyncedCommit 前进
   // （真机实证：基线被推进到远端 tip 后，AI 对齐看到「远端==基线 → 保留本机」，
   // 对端改动在下一次推送时被覆盖）。pendingBoth 记住每个未解决文件的真基线。
   state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
   // 挂账复核（0.4.8）：记账基线同样失效的挂账在这里销账/修正——否则它每轮都被
   // preserve 回退成远端版本，本机版本永远推不上去（真机会话日志实证）
-  const pendingReview = await revalidatePendingBoth(binary, repoDir, state, logger)
+  const sessionPrefixes = spec.filter(g => g.name === 'sessions').flatMap(g => g.sources.map(s => normGitPath(s.to)))
+  const pendingReview = await revalidatePendingBoth(binary, repoDir, state, logger, sessionPrefixes)
   const applied = []        // safely written back to live
   const bothModified = []   // both sides changed → AI align / conflict PR
   const remoteDeleted = []  // gone on remote; live keeps its copy
@@ -1445,11 +1563,36 @@ async function reconcileRemote(binary, eff, { repoDir, state, logger, roots }) {
       delete state.pendingBoth[p]
       continue
     }
+    const sessionResult = await safeSessionWrite(spec, p, null)
+    if (sessionResult !== null) {
+      let data = null
+      const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', 'FETCH_HEAD', '--', p], repoDir)
+      if (entry) data = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir)
+      const written = data === null ? sessionResult : await safeSessionWrite(spec, p, data)
+      if (written.reason === 'io' || written.reason === 'invalid') throw new Error('Session could not be applied safely')
+      if (written.status === 'applied') { applied.push(p); delete state.pendingBoth[p] }
+      else {
+        let local = null
+        try { local = await fsP.readFile(livePath) } catch {}
+        if (data !== null && local !== null && Buffer.compare(local, data) === 0) delete state.pendingBoth[p]
+        else {
+          const base = state.pendingBoth[p] || diffBase
+          state.pendingBoth[p] = base
+          bothModified.push({ shadowPath: p, livePath, baseCommit: base })
+          localKept.push(p)
+        }
+      }
+      continue
+    }
     let remoteBuf = null
-    try { remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir) } catch { remoteBuf = null }
+    const remoteEntry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', 'FETCH_HEAD', '--', p], repoDir)
+    if (remoteEntry) remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir)
     if (remoteBuf === null) {
       // 远端为准：远端删了本地也删；其余策略远端删除从不镜像
-      if (strategy === 'remote') { try { await fsP.unlink(livePath); applied.push(p) } catch {} }
+      if (strategy === 'remote') {
+        try { await fsP.unlink(livePath); applied.push(p) }
+        catch (error) { if (error.code !== 'ENOENT') throw new Error('Remote deletion could not be applied') }
+      }
       else remoteDeleted.push(p)
       delete state.pendingBoth[p]
       continue
@@ -1463,7 +1606,7 @@ async function reconcileRemote(binary, eff, { repoDir, state, logger, roots }) {
     // 覆盖·远端为准：无条件镜像远端（含本地改过的文件），不进冲突流程
     if (strategy === 'remote') {
       delete state.pendingBoth[p]
-      try { await atomicWriteFile(livePath, remoteBuf); applied.push(p) } catch {}
+      await atomicWriteFile(livePath, remoteBuf); applied.push(p)
       continue
     }
     // 无共同基线：无法判断远端是否动过，本机已有的文件一律保持不动（不覆盖、不挂账）
@@ -1484,7 +1627,7 @@ async function reconcileRemote(binary, eff, { repoDir, state, logger, roots }) {
       continue
     }
     delete state.pendingBoth[p]
-    try { await atomicWriteFile(livePath, remoteBuf); applied.push(p) } catch {}
+    await atomicWriteFile(livePath, remoteBuf); applied.push(p)
   }
   // 长期挂着的销账清理：不在本轮变更集里且 live 已与远端一致
   for (const p of Object.keys(state.pendingBoth)) {
@@ -1495,13 +1638,14 @@ async function reconcileRemote(binary, eff, { repoDir, state, logger, roots }) {
     try { remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${p}`, repoDir) } catch { remoteBuf = null }
     let liveBuf = null
     try { liveBuf = await fsP.readFile(livePath) } catch {}
-    if (remoteBuf === null || (liveBuf !== null && Buffer.compare(liveBuf, remoteBuf) === 0)) delete state.pendingBoth[p]
+    if (liveBuf !== null && remoteBuf !== null && Buffer.compare(liveBuf, remoteBuf) === 0) delete state.pendingBoth[p]
+    else if (remoteBuf === null && !sessionPrefixes.some(prefix => p === prefix || p.startsWith(prefix + '/'))) delete state.pendingBoth[p]
   }
   // advance shadow baseline to FETCH_HEAD — safe items now match live, so the
   // subsequent push overlay keeps every remote-only file instead of deleting it.
   // (记录用的 lastSyncedCommit 同样前进：未解决文件的真基线在 pendingBoth 里逐文件记账)
-  await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
-  await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
+  await gitExec(binary, ['checkout', eff.branch], repoDir)
+  await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir)
   state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
   return {
     reconciled: true, applied, bothModified, remoteDeleted, localKept, changed: changed.length,
@@ -1944,6 +2088,12 @@ async function applyRemotePullPlan(binary, eff, { repoDir, state, roots }, plan)
       const remoteBuf = await gitShowBuf(binary, `${BROWSE_REF}:${p.remotePath}`, repoDir)
       const livePath = resolveLivePath(spec, p.logicalPath)
       if (!livePath) { failed.push({ path: p.remotePath, error: '无法映射到 live 路径' }); continue }
+      const sessionResult = await safeSessionWrite(spec, p.logicalPath, remoteBuf)
+      if (sessionResult !== null) {
+        if (sessionResult.status === 'applied') applied.push(p.remotePath)
+        else failed.push({ path: p.remotePath, error: 'Session is active or unavailable; not overwritten' })
+        continue
+      }
       await atomicWriteFile(livePath, remoteBuf)
       applied.push(p.remotePath)
     } catch (e) { failed.push({ path: p.remotePath, error: String(e && e.message) }) }
@@ -2569,11 +2719,32 @@ async function runAutoFixIfPresent(dh, logger) {
     const targetScript = fsSync.existsSync(skillPy) ? skillPy : fsSync.existsSync(dshSkillPy) ? dshSkillPy : null;
     if (!targetScript) return;
 
-    // Chạy ngầm python fix-dsh-agy.py
+    // 输出写日志文件（detached + stdio ignore 时失败完全不可见：真机实证，
+    // python 崩了几个月没人知道）。PYTHONDONTWRITEBYTECODE：__pycache__/*.pyc
+    // 是二进制，会被导出前的 secret guard 判为 binary-not-inspected 而卡住同步。
+    const logFile = join(dh, 'dsh-sync', 'autofix.log');
+    let fd = null;
+    try {
+      fsSync.mkdirSync(join(dh, 'dsh-sync'), { recursive: true });
+      fd = fsSync.openSync(logFile, 'a');
+      fsSync.writeSync(fd, `\n[${new Date().toISOString()}] dsh-sync auto-repair start: ${targetScript}\n`);
+    } catch { fd = null; }
     const proc = cp.spawn('python', [targetScript], {
       detached: true,
-      stdio: 'ignore',
+      stdio: ['ignore', fd === null ? 'ignore' : fd, fd === null ? 'ignore' : fd],
       windowsHide: true,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONUNBUFFERED: '1' },
+    });
+    if (fd !== null) { try { fsSync.closeSync(fd) } catch {} }
+    proc.on('exit', (code, signal) => {
+      try {
+        fsSync.appendFileSync(logFile, `[${new Date().toISOString()}] exit code=${code} signal=${signal || ''}\n`);
+      } catch {}
+      if (code !== 0 && logger && typeof logger.warn === 'function') logger.warn(`dsh-sync: fix-dsh-agy.py exited with ${code}`);
+    });
+    proc.on('error', (e) => {
+      try { fsSync.appendFileSync(logFile, `[${new Date().toISOString()}] spawn error: ${e && e.message}\n`) } catch {}
+      if (logger && typeof logger.warn === 'function') logger.warn(`dsh-sync: auto fix-dsh-agy run: ${e && e.message}`);
     });
     proc.unref();
   } catch (e) {
@@ -2854,6 +3025,7 @@ module.exports = {
             // reconcile first: pull remote-only/untouched changes into live so
             // the full-snapshot push below never deletes another replica's adds
             result.reconcile = await reconcileRemote(eff.gitBinary, eff, ctx2).catch(e => { result.reconcileError = String(e && e.message); return null })
+            if (result.reconcileError) throw new Error('Reconciliation failed; push skipped')
             const fresh = (result.reconcile && Array.isArray(result.reconcile.bothModified)) ? result.reconcile.bothModified : []
             state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
             // 已挂账未解决的 bothModified 一并纳入（reconcile 只报本轮变更集里的文件，
@@ -2866,9 +3038,12 @@ module.exports = {
               })
               .filter(Boolean)
             const both = [...fresh, ...pendings]
+            const syncGroups = syncSpec(eff, defaultRoots(), state.instanceId)
+            const sessionPrefixes = syncGroups.filter(g => g.name === 'sessions').flatMap(g => g.sources.map(s => normGitPath(s.to)))
+            const alignableBoth = both.filter(f => !sessionPrefixes.some(prefix => f.shadowPath === prefix || f.shadowPath.startsWith(prefix + '/')))
             // 双方都改过的文件不随快照推送（preserve）：远端版本留在 main，本机版本留在
             // live，等 AI 智能对齐做语义合并——不再静默覆盖
-            result.push = await runPush(eff.gitBinary, eff, { ...ctx2, preserve: both.map(f => f.shadowPath) }).catch(e => { result.pushError = String(e && e.message); return null })
+            result.push = await runPush(eff.gitBinary, eff, { ...ctx2, partialSafe: true, preserve: both.map(f => f.shadowPath) }).catch(e => { result.pushError = String(e && e.message); return null })
             // A failed push may leave a conflicted or otherwise untrusted shadow
             // tree; do not use it to update live files in the same run.
             if (!result.pushError) result.pull = await runPull(eff.gitBinary, eff, ctx2).catch(e => { result.pullError = String(e && e.message); return null })
@@ -2878,13 +3053,13 @@ module.exports = {
             result.alignSkipped = autoAlign && eff.conflictMode === 'ai' && both.length > AUTO_ALIGN_MAX_FILES
               ? { reason: `bothModified ${both.length} 个，超过自动对齐规模上限 ${AUTO_ALIGN_MAX_FILES}（多为双机首次收敛 churn，非人工冲突）；保留双方版本，可到设置页手动处理` }
               : undefined
-            if (!result.pushError && autoAlign && eff.conflictMode === 'ai' && both.length > 0 && both.length <= AUTO_ALIGN_MAX_FILES && !alignState.active) {
-              const sig = both.map(f => f.shadowPath).sort().join('|')
+            if (!result.pushError && !(result.push && result.push.partial) && autoAlign && eff.conflictMode === 'ai' && alignableBoth.length > 0 && alignableBoth.length <= AUTO_ALIGN_MAX_FILES && !alignState.active) {
+              const sig = alignableBoth.map(f => f.shadowPath).sort().join('|')
               if (sig !== alignState.lastSig || Date.now() - alignState.lastAt > ALIGN_COOLDOWN_MS) {
                 alignState.lastSig = sig
                 alignState.lastAt = Date.now()
-                const startedJob = await startAlignJob(eff, both)
-                if (startedJob) result.align = { jobId: startedJob.id, bothModified: both.map(f => f.shadowPath) }
+                const startedJob = await startAlignJob(eff, alignableBoth)
+                if (startedJob) result.align = { jobId: startedJob.id, bothModified: alignableBoth.map(f => f.shadowPath) }
               }
             }
           }
@@ -3433,6 +3608,7 @@ module.exports = {
             let syncResult = null
             try { syncResult = await runSync({ autoAlign: false }) }
             catch (e) { sendJson(res, 400, { error: '同步预检失败：' + String(e && e.message || e) }); return }
+            if (syncResult && (syncResult.pushError || syncResult.push && syncResult.push.partial)) { sendJson(res, 409, { error: 'Sync incomplete; automatic alignment skipped' }); return }
             const rec = syncResult && syncResult.reconcile
             const fresh = (rec && Array.isArray(rec.bothModified)) ? rec.bothModified : []
             state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
@@ -3443,6 +3619,8 @@ module.exports = {
                 return livePath ? { shadowPath: p, livePath, baseCommit: state.pendingBoth[p] } : null
               })
               .filter(Boolean)]
+            const sessionPrefixes = syncSpec(eff, defaultRoots(), state.instanceId).filter(g => g.name === 'sessions').flatMap(g => g.sources.map(s => normGitPath(s.to)))
+            if (both.some(f => sessionPrefixes.some(prefix => f.shadowPath === prefix || f.shadowPath.startsWith(prefix + '/')))) { sendJson(res, 409, { error: 'Active session conflicts require manual resolution; agent alignment skipped' }); return }
             const job = await startAlignJob(eff, both)
             sendJson(res, 202, {
               jobId: job.id, status: job.status,

@@ -18,24 +18,28 @@ async function tree(run) {
 }
 
 test('scans clean zstd and detects known secrets in every concatenated frame', { skip: !available }, async () => {
-  const secret = 'opaque-fixture-secret'
+  // Opaque, placeholder-free fixtures: the guard ignores documented stand-ins.
+  const secret = 'Zq7Lm2Rt9Wb4Yc6Np1Kd'
+  const other = 'Kd8Yc5Np2Wb7Rt4Lm9Zq'
   assert.equal(assertSafeExportBytes(Buffer.concat([frame('safe\n'), frame('also safe\n')])).ok, true)
-  for (const bytes of [frame(`text ${secret}`), Buffer.concat([frame('safe\n'), frame(`text ${secret}`)]), Buffer.concat([frame('text opaque-fixture-'), frame('secret')])]) {
+  for (const bytes of [frame(`text ${secret}`), Buffer.concat([frame('safe\n'), frame(`text ${secret}`)]), Buffer.concat([frame('text Zq7Lm2Rt9'), frame('Wb4Yc6Np1Kd')])]) {
     assert.throws(() => assertSafeExportBytes(bytes, { knownSecrets: [secret] }), error => {
       assert.ok(hasCode('known-secret')(error))
-      assert.doesNotMatch(error.message + JSON.stringify(error.findings), /opaque-fixture-secret/)
+      assert.doesNotMatch(error.message + JSON.stringify(error.findings), /Zq7Lm2Rt9/)
       return true
     })
   }
   // JSONL may escape a credential even when no raw bytes match.
-  const escaped = '{"role":"user","content":"opaque-fixture-\\u0073ecret"}\n{"role":"assistant","content":"safe"}\n'
+  const escaped = '{"role":"user","content":"Zq7Lm2Rt9\\u0057b4Yc6Np1Kd"}\n{"role":"assistant","content":"safe"}\n'
   assert.throws(() => assertSafeExportBytes(frame(escaped), { knownSecrets: [secret] }), hasCode('known-secret'))
-  const escapedKey = '{"safe":1}\n{"to\\u006ben":"sensitive"}\n'
+  const escapedKey = `{"safe":1}\n{"to\\u006ben":"${other}"}\n`
   assert.throws(() => assertSafeExportBytes(frame(escapedKey)), hasCode('secret-field'))
-  const escapedSecretKey = '{"safe":1}\n{"opaque-fixture-\\u0073ecret":"x"}\n'
+  const escapedSecretKey = `{"safe":1}\n{"Zq7Lm2Rt9\\u0057b4Yc6Np1Kd":"x"}\n`
   assert.throws(() => assertSafeExportBytes(frame(escapedSecretKey), { knownSecrets: [secret] }), hasCode('known-secret'))
+  const nested = JSON.stringify({ role: 'tool', content: JSON.stringify({ password: other }) }) + '\n' + JSON.stringify({ ok: true }) + '\n'
+  assert.throws(() => assertSafeExportBytes(frame(nested)), hasCode('secret-field'))
   await tree(async root => {
-    await writeFile(join(root, 'session.v4.jsonl.zstd'), frame('password: test-value\n'))
+    await writeFile(join(root, 'session.v4.jsonl.zstd'), frame(`password: ${other}\n`))
     await assert.rejects(assertSafeExportTree(root), hasCode('secret-field'))
   })
 })

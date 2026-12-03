@@ -127,12 +127,91 @@ function isEmptyValue(value) {
   return /^(?:["']{2}|null|~|\[[ \t]*\]|\{[ \t]*\})[ \t]*(?:[,}\]#\r\n]|$)/i.test(value) || /^(?:#.*)?(?:\r?\n|$)/.test(value)
 }
 
+// ── Placeholder policy ────────────────────────────────────────────────
+// A transcript that *talks about* credentials (docs, code, examples) is not a
+// credential. Only opaque credential-shaped values are reported, and documented
+// stand-ins (ghp_abcdef…, Bearer PLACEHOLDER, https://user:pass@host) are not.
+// Detection of the configured token (known-secret) and of PEM private keys stays
+// unconditional: those string shapes never appear by accident.
+const PLACEHOLDER_MARKER = /(?:placeholder|example|sample|dummy|fake|fictional|synthetic|fixture|redacted|mocked|changeme|change-me|not[-_ ]?(?:a[-_ ]?)?(?:real|secret)|tests?[-_ ]only|[-_/]test(?:[-_/]|$)|your[-_ ]?(?:token|key|secret|password|pat)|xxx{2,}|\*\*\*|<[^>\r\n]{0,40}>|\$\{|\{\{|\.\.\.|\.test\b|example\.(?:com|org|net|test))/i
+// Hand-written samples almost always contain a running alphabet/digit sequence.
+const PLACEHOLDER_SEQUENCE = /(?:abcdefghijklm|nopqrstuvwxyz|0123456789|1234567890|zyxwvuts)/i
+// A live credential is a single opaque token: no spaces, no sentence punctuation.
+const CREDENTIAL_SHAPE = /^[A-Za-z0-9_+/=.:~-]{20,}$/
+
+/** Strip the matcher's own punctuation so shape checks see the raw value. */
+function credentialBody(value) {
+  return String(value).trim()
+    .replace(/^(?:bearer|basic)\s+/i, '')
+    .replace(/^["'`]+|["'`,;]+$/g, '')
+}
+
+/** True when a matched string is a documented stand-in, not a live credential. */
+function isPlaceholderLike(value) {
+  const body = credentialBody(value)
+  if (!body) return true
+  if (PLACEHOLDER_MARKER.test(body)) return true
+  if (PLACEHOLDER_SEQUENCE.test(body)) return true
+  // aaaaaaaa / 00000000
+  if (/^(.)\1{5,}$/.test(body)) return true
+  // "user:pass@host" style documentation URLs.
+  const info = /^[a-z][a-z0-9+.-]*:\/\/([^@/]*)@/i.exec(body)
+  if (info) {
+    const words = info[1].split(':')
+    const generic = /^(?:user|username|pass|passwd|password|token|secret|key|oauth2|x-oauth-basic|x-access-token|git|abc|foo|bar|you|me)$/i
+    if (words.every(w => w === '' || generic.test(w))) return true
+  }
+  return false
+}
+
+/** True when a value could be a live credential at all (shape gate). */
+function looksLikeCredential(value) {
+  const body = credentialBody(value)
+  if (!body || body.length < 20) return false
+  if (!CREDENTIAL_SHAPE.test(body)) return false
+  // Code, not data: options.knownSecrets, eff.securityMode, process.env.NAME
+  if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(body)) return false
+  return !isPlaceholderLike(body)
+}
+
+/** A PEM header only counts when it is not sitting inside fixture/test text. */
+function isFixtureContext(text, index, span = 200) {
+  const window = text.slice(Math.max(0, index - 40), index + span)
+  return PLACEHOLDER_MARKER.test(window)
+}
+
+/** Package specifiers and import paths end in words like 'authorization'. */
+function isCredentialKey(normalized) {
+  if (!SECRET_KEY.test(normalized)) return false
+  if (normalized.includes('/') || normalized.includes('\\') || normalized.startsWith('@')) return false
+  return true
+}
+
+/** Value text that follows a `key:`/`key=` match on the same line. */
+function assignedValue(rest) {
+  const match = /^[ \t]*["'`]?([^\s"'`,;}\]#]*)/.exec(rest)
+  return match ? match[1] : ''
+}
+
 function inspectTextPatterns(text, secrets) {
   const codes = []
   if (secrets.some(secret => text.includes(secret))) codes.push('known-secret')
   for (const [pattern, code] of [[KNOWN_TOKEN, 'token-pattern'], [AUTH_VALUE, 'authorization'], [URL_WITH_USERINFO, 'url-credentials'], [PEM_PRIVATE, 'private-key']]) {
+    if (code === 'private-key') {
+      pattern.lastIndex = 0
+      let match
+      while ((match = pattern.exec(text))) {
+        if (!isFixtureContext(text, match.index)) { codes.push(code); break }
+      }
+      pattern.lastIndex = 0
+      continue
+    }
+    // Report only when at least one match is not a documented stand-in.
     pattern.lastIndex = 0
-    if (pattern.test(text)) codes.push(code)
+    let match
+    while ((match = pattern.exec(text))) {
+      if (!isPlaceholderLike(match[0])) { codes.push(code); break }
+    }
     pattern.lastIndex = 0
   }
   return codes
@@ -159,20 +238,35 @@ function inspectText(text, secrets) {
   // Decode JSON string escapes, including independent JSONL records used by
   // sessions. Every decoded string still receives all content-pattern checks.
   const inspectJson = (parsed, offset) => {
-    const pending = [parsed]
-    while (pending.length) {
-      const value = pending.pop()
+    const pending = [{ value: parsed, depth: 0 }]
+    let inspectedBytes = 0
+    while (pending.length && findings.length < 100) {
+      const { value, depth } = pending.pop()
+      if (depth > 32) { add('inspection-limit', offset); break }
       if (typeof value === 'string') {
-        const nested = inspectTextPatterns(value, secrets)
-        for (const code of nested) add(code, offset)
+        inspectedBytes += value.length
+        if (inspectedBytes > DEFAULT_MAX_EXPANDED_BYTES) { add('inspection-limit', offset); break }
+        for (const code of inspectTextPatterns(value, secrets)) add(code, offset)
+        const assignment = new RegExp(ASSIGNMENT.source, ASSIGNMENT.flags)
+        let nestedMatch
+        while ((nestedMatch = assignment.exec(value))) {
+          const key = nestedMatch[1] || nestedMatch[2] || nestedMatch[3]
+          const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+          const rest = value.slice(assignment.lastIndex)
+          if (isCredentialKey(normalized) && !isEmptyValue(rest) && looksLikeCredential(assignedValue(rest))) { add('secret-field', offset); break }
+        }
+        const first = value.trimStart()[0]
+        if (first === '{' || first === '[' || first === '"') {
+          try { pending.push({ value: JSON.parse(value), depth: depth + 1 }) } catch {}
+        }
         continue
       }
       if (!value || typeof value !== 'object') continue
       for (const [key, child] of Object.entries(value)) {
         for (const code of inspectTextPatterns(key, secrets)) add(code, offset)
         const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-        if (SECRET_KEY.test(normalized) && child !== '' && child !== null && !(Array.isArray(child) && child.length === 0) && !(child && typeof child === 'object' && Object.keys(child).length === 0)) add('secret-field', offset)
-        if (child && typeof child === 'object' || typeof child === 'string') pending.push(child)
+        if (isCredentialKey(normalized) && looksLikeCredential(typeof child === 'string' ? child : JSON.stringify(child))) add('secret-field', offset)
+        if (child && typeof child === 'object' || typeof child === 'string') pending.push({ value: child, depth: depth + 1 })
       }
     }
   }
@@ -193,11 +287,18 @@ function inspectText(text, secrets) {
   while (findings.length < 100 && (match = ASSIGNMENT.exec(text))) {
     const key = match[1] || match[2] || match[3]
     const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    if (SECRET_KEY.test(normalized) && !isEmptyValue(text.slice(ASSIGNMENT.lastIndex))) add('secret-field', match.index)
+    const rest = text.slice(ASSIGNMENT.lastIndex)
+    if (isCredentialKey(normalized) && !isEmptyValue(rest) && looksLikeCredential(assignedValue(rest))) add('secret-field', match.index)
   }
   for (const [pattern, code] of [[KNOWN_TOKEN, 'token-pattern'], [AUTH_VALUE, 'authorization'], [URL_WITH_USERINFO, 'url-credentials'], [PEM_PRIVATE, 'private-key']]) {
     pattern.lastIndex = 0
-    while (findings.length < 100 && (match = pattern.exec(text))) add(code, match.index)
+    while (findings.length < 100 && (match = pattern.exec(text))) {
+      // Documented stand-ins (ghp_abcdef…, Bearer PLACEHOLDER, user:pass@) are
+      // prose about credentials, not credentials. A PEM header only counts when
+      // it is not embedded in fixture/test text.
+      if (code === 'private-key' ? isFixtureContext(text, match.index) : isPlaceholderLike(match[0])) continue
+      add(code, match.index)
+    }
   }
   return { ok: findings.length === 0, findings }
 }

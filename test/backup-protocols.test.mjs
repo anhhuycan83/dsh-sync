@@ -470,11 +470,11 @@ test('legacy local backup can be restored even when it contains credentials or b
   try {
     const proto = { kind: 'local', dir: join(tmp, 'backup-dir') }
     const legacy = join(proto.dir, 'backup', 'inst', 'snapshots', 'old')
-    await write(join(legacy, 'settings', 'settings.yaml'), 'token: old-fake-secret\n')
+    await write(join(legacy, 'settings', 'settings.yaml'), 'token: Zq7Lm2Rt9Wb4Yc6Np1Kd\n')
     await write(join(legacy, 'skills', 'binary.dat'), Buffer.from([0, 1, 2]))
     const dest = join(tmp, 'restore')
     await I.fetchSnapshotFromProtocol(proto, { instanceId: 'inst', snapName: 'old' }, dest)
-    assert.equal(await fsp.readFile(join(dest, 'settings', 'settings.yaml'), 'utf8'), 'token: old-fake-secret\n')
+    assert.equal(await fsp.readFile(join(dest, 'settings', 'settings.yaml'), 'utf8'), 'token: Zq7Lm2Rt9Wb4Yc6Np1Kd\n')
     assert.deepEqual(await fsp.readFile(join(dest, 'skills', 'binary.dat')), Buffer.from([0, 1, 2]))
     await assert.rejects(I.promoteSnapshotToProtocol(proto, dest, { instanceId: 'inst', snapName: 'new', exportGuardOptions: { knownSecrets: [] } }), e => e.code === 'DSH_SYNC_EXPORT_BLOCKED')
   } finally { await fsp.rm(tmp, { recursive: true, force: true }) }

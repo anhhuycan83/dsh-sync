@@ -116,6 +116,41 @@ test('compressed session export scans content and blocks hidden secrets', { skip
   assert.equal((await git(['status', '--porcelain'], repoDir)).trim(), '')
 }))
 
+test('partial push bootstraps an empty remote without unsafe files', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-sync-partial-empty-'))
+  const remote = join(tmp, 'remote.git'), repoDir = join(tmp, 'repo'), skills = join(tmp, 'skills')
+  try {
+    await git(['init', '--bare', '-b', 'main', remote]); await git(['init', '-b', 'main', repoDir]); await mkdir(skills)
+    await writeFile(join(skills, 'safe.txt'), 'safe file\n'); await writeFile(join(skills, 'secret.txt'), 'password: Zq7Lm2Rt9Wb4Yc6Np1Kd\n')
+    const eff = { repoUrl: remote, branch: 'main', token: '', syncSkills: true }
+    const opts = { repoDir, instanceId: 'empty-partial', state: {}, logger: { warn() {} }, roots: { dshSkills: skills }, exportGuardOptions: {}, partialSafe: true }
+    const result = await I.runPush('git', eff, opts)
+    assert.equal(result.pushed, true); assert.equal(result.partial, true); assert.equal(result.heldCount, 1)
+    assert.equal(await git(['--git-dir', remote, 'show', 'main:skills/dsh/safe.txt']), 'safe file\n')
+    await assert.rejects(git(['--git-dir', remote, 'show', 'main:skills/dsh/secret.txt']))
+    assert.equal(await readFile(join(skills, 'secret.txt'), 'utf8'), 'password: Zq7Lm2Rt9Wb4Yc6Np1Kd\n')
+  } finally { await rm(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+})
+
+test('partial push preserves local secrets and existing remote session baseline', { skip: typeof zlib.zstdCompressSync !== 'function' }, async () => localRepo(async ({ tmp, remote, repoDir }) => {
+  const sessions = join(tmp, 'sessions', 'project', 'one'), skills = join(tmp, 'skills')
+  await mkdir(sessions, { recursive: true }); await mkdir(skills, { recursive: true })
+  const target = join(sessions, 'session.v4.jsonl.zstd'), secret = 'synthetic-hold-opaque-token-42'
+  const clean = zlib.zstdCompressSync(Buffer.from('{"safe":"before"}\n'))
+  await writeFile(target, clean); await writeFile(join(skills, 'SKILL.md'), 'safe first\n')
+  const eff = { repoUrl: remote, branch: 'main', token: secret, syncSessions: true, sessionsStrategy: 'union', syncSkills: true }
+  const state = {}, opts = { repoDir, instanceId: 'partial', state, logger: { warn() {} }, roots: { sessions: join(tmp, 'sessions'), dshSkills: skills }, exportGuardOptions: { knownSecrets: [secret] }, partialSafe: true }
+  assert.equal((await I.runPush('git', eff, opts)).pushed, true)
+  const unsafe = zlib.zstdCompressSync(Buffer.from(`{"content":"${secret}"}\n`))
+  await writeFile(target, unsafe); await writeFile(join(skills, 'SKILL.md'), 'safe second\n')
+  const result = await I.runPush('git', eff, opts)
+  assert.equal(result.pushed, true); assert.equal(result.partial, true); assert.equal(result.heldCount, 1)
+  assert.deepEqual(await readFile(target), unsafe)
+  const remoteSession = await new Promise((resolve, reject) => execFile('git', ['--git-dir', remote, 'show', 'main:sessions/project/one/session.v4.jsonl.zstd'], { encoding: null }, (e, out) => e ? reject(e) : resolve(out)))
+  assert.deepEqual(remoteSession, clean)
+  assert.equal(await git(['--git-dir', remote, 'show', 'main:skills/dsh/SKILL.md']), 'safe second\n')
+}))
+
 test('conflict finalization rejects a credential in new commit metadata', async () => localRepo(async ({ remote, repoDir }) => {
   const branch = 'sync/test/1'
   await git(['checkout', '-b', branch], repoDir)
