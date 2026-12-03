@@ -768,6 +768,10 @@ function defaultRoots() {
     homeAgentsSkills: join(home, 'agents', 'skills'),
     sessions: join(dh, 'sessions'),
     settingsFile: join(dh, 'settings.yaml'),
+    // User-global agent rules (~/.dsh/AGENTS.md, scope "user-global" of
+    // dsh-agent-instructions): every machine must run the same rules, so this
+    // file is shared, not backed up per instance.
+    agentsFile: join(dh, 'AGENTS.md'),
     profiles: join(dh, 'profiles'),
   }
 }
@@ -801,6 +805,14 @@ function syncSpec(eff, roots = defaultRoots(), instanceId = 'instance') {
     name: 'settings', strategy: settingsStrategy,
     // 整文件同步、不脱敏——前提是私仓校验通过
     sources: [{ from: roots.settingsFile, to: settingsStrategy === 'backup' ? backup('settings/settings.yaml') : 'settings/settings.yaml', file: true }],
+  })
+  // Shared user-global rules file. Kept at a provider-independent, shared path
+  // (never backup/<instance>) so a new machine receives it on first join; gated by
+  // syncSettings because it is configuration-class, not data. keepWhenMissing is
+  // deliberate: a machine without ~/.dsh/AGENTS.md must not delete the remote copy.
+  if (eff.syncSettings && roots.agentsFile) groups.push({
+    name: 'agents', strategy: 'union',
+    sources: [{ from: roots.agentsFile, to: 'agents/AGENTS.md', file: true, keepWhenMissing: true }],
   })
   if (eff.syncPlugins) groups.push({
     name: 'plugins', strategy: pluginsStrategy,
@@ -904,7 +916,12 @@ async function mirrorLiveToShadow(spec, shadowDir, strict = false) {
           await fsP.mkdir(join(target, '..'), { recursive: true })
           if (strict) await copyStableFile(src.from, target)
           else await fsP.copyFile(src.from, target)
-        } catch { if (strict) throw new Error('Source snapshot unavailable'); try { await fsP.unlink(target) } catch {} }
+        } catch {
+          if (strict) throw new Error('Source snapshot unavailable')
+          // keepWhenMissing: a shared config file this machine does not have must
+          // not read as a deletion of the copy another machine published.
+          if (!src.keepWhenMissing) { try { await fsP.unlink(target) } catch {} }
+        }
       } else {
         if (strict) await fsP.rm(target, { recursive: true, force: true })
         else await fsP.rm(target, { recursive: true, force: true }).catch(() => {})

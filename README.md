@@ -19,6 +19,7 @@
   - 技能 skills（默认开，策略=并集）：覆盖 `~/.dsh/skills`、`~/.agents/skills`、`~/agents/skills` 三个根；新增都收、双方改动交 AI 语义合并
   - 会话 sessions（默认关，策略=备份）：写 `backup/<实例ID>/`，各机云上独立，本地永不被覆盖
   - 设置 settings.yaml（默认开，策略=备份）：机器专属配置不打架，想共享键用「AI 智能对齐」逐键并
+  - 规则 AGENTS.md（随 settings 开关，策略=并集）：`~/.dsh/AGENTS.md` 是 dsh 的 user-global 规则文件，走**共用路径** `agents/AGENTS.md`（不在 `backup/<实例ID>/` 里），所以新机器首次加入就能收到；本机没有该文件时**不会**删除远端已发布的版本
   - 插件清单（默认开，策略=备份）：各机 bundle/依赖清单互不覆盖（跨机整文件覆盖曾致宿主 crash loop）
   - 四种策略：**备份**（各机独立，永不被覆盖）/ **并集**（新增都收、逐文件三方、冲突交 AI）/ **覆盖·远端为准**（本地只读镜像，远端删本地也删）/ **覆盖·本地为准**（只推不拉）
 - **快照：本地优先，通用上云，勾选才传**
@@ -316,6 +317,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.4.19 | 0.1.7-rc.2 | Đồng bộ `~/.dsh/AGENTS.md` (quy tắc user-global của `dsh-agent-instructions`) như một phần của nhóm *settings*: xuất bản ở đường dẫn dùng chung `agents/AGENTS.md` (không nằm trong `backup/<instance>/`) nên máy mới nhận được ngay khi first-join, kéo về chỉ khi file local chưa bị sửa. `keepWhenMissing`: máy chưa có `AGENTS.md` **không** xoá bản đã publish của máy khác. Tắt `syncSettings` là tắt luôn nhóm này. |
 | 0.4.18 | 0.1.7-rc.2 | Dọn nhánh tạm: chỉ tạo nhánh `sync/<instance>/<ts>` khi provider cần PR (GitCode/Gitee), và xoá nhánh local đó sau khi PR merge/bị chặn — trước đây mỗi lượt sync để lại một ref (368 nhánh sau 8 ngày). Đường push thẳng (GitHub/self-hosted) commit trên detached HEAD nên không sinh ref. `parseRepoUrl` nhận cả đường dẫn Windows có `\` khi nhận diện host. Thêm test cho luồng PR + partial-safe (hold file bẩn, PR vẫn merge với phần sạch). |
 | 0.4.17 | 0.1.7-rc.2 | Đồng bộ Git một phần khi guard phát hiện dữ liệu nghi vấn; giữ nguyên session đang hoạt động và báo xung đột thay vì ghi đè. Các session đã tồn tại không tự nhận bản cập nhật khác từ remote. Guard bỏ qua giá trị placeholder/tài liệu (`ghp_abcdef…`, `Bearer PLACEHOLDER`, `https://user:pass@`, `fictional-*`, `synthetic-*`, `*-test-*`), bỏ qua tên package `@scope/pkg-*`, và chỉ báo `secret-field` khi giá trị thực sự có dạng credential (≥20 ký tự, không khoảng trắng, không phải biểu thức code); PEM nằm trong ngữ cảnh test được bỏ qua. Không mirror `__pycache__`/`.pytest_cache`/`node_modules` trong skills (file `.pyc` binary từng làm chặn cả lần sync) và ghi log auto-repair ra `~/.dsh/dsh-sync/autofix.log`. |
 | 0.4.16 | 0.1.7-rc.2 | Kiểm tra nội dung zstd có giới hạn trước khi xuất, bao gồm JSONL và các frame nối tiếp; vẫn chặn bí mật hoặc dữ liệu không kiểm tra được. Yêu cầu Node 22.15+ hoặc 23.8+. |
