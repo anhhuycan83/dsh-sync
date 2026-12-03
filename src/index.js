@@ -567,8 +567,9 @@ function parseRepoUrl(url) {
     // Only inspect path-like inputs containing a known host (e.g. '/tmp/gitcode.com/o/r.git').
     const localPath = !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^git@[^:]+:/.test(raw)
     if (localPath && !/[\\/](?:gitcode\.(?:com|net)|gitee\.com)[\\/]/i.test(raw)) return null
-    // 不是可解析的 URL：按「路径里嵌着 known host」扫（旧版宽松正则的等价物）
-    const m = raw.match(/(?:^|\/)(gitcode\.(?:com|net)|gitee\.com)\/([^/]+)\/([^/?.]+?)(?:\.git)?(?:[/?#]|$)/i)
+    // 不是可解析的 URL：按「路径里嵌着 known host」扫（旧版宽松正则的等价物）。
+    // 分隔符接受 \\，Windows 上的本地影子仓库路径同样要能识别。
+    const m = raw.match(/(?:^|[\\/])(gitcode\.(?:com|net)|gitee\.com)[\\/]([^\\/]+)[\\/]([^\\/?.]+?)(?:\.git)?(?:[\\/?#]|$)/i)
     if (!m) return null
     const provider = providerOfHost(m[1])
     if (!providerSupportsPr(provider)) return null
@@ -1167,7 +1168,17 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   }
 
   // 4. commit on a fresh branch
-  await git(['checkout', '-b', branch])
+  // A temporary branch ref is only needed when a PR must be opened from it. For
+  // push-only providers the commit is made on the detached HEAD that already
+  // points at the remote baseline, so no local ref is left behind every cycle.
+  const parsed = parseRepoUrl(eff.repoUrl)
+  let tempBranch = null
+  if (parsed) { await git(['checkout', '-b', branch]); tempBranch = branch }
+  const dropTempBranch = async () => {
+    if (!tempBranch) return
+    await git(['branch', '-D', tempBranch]).catch(() => {})
+    tempBranch = null
+  }
   await git(['add', '-A'])
   // Scan the committed index bytes, not mutable live files. This is the exact
   // tree that would otherwise be committed and pushed.
@@ -1181,6 +1192,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     } else {
       await git(['checkout', '--orphan', eff.branch]).catch(() => {})
     }
+    await dropTempBranch()
     return { pushed: false, nothingToCommit: true, partial: heldCount > 0, heldCount }
   }
   try {
@@ -1203,11 +1215,11 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
       await git(['rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', '.'])
       await git(['clean', '-fd'])
     }
+    await dropTempBranch()
     throw error
   }
 
   // 5. Push & merge:
-  const parsed = parseRepoUrl(eff.repoUrl)
   if (!parsed) {
     // GitHub/GitLab/自建 git (không qua PR): Đẩy trực tiếp vào nhánh mục tiêu (main) và tự động merge
     try {
@@ -1300,6 +1312,9 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   } finally {
     // 未推进到 main（409/冲突/抛错）→ 恢复基线，保证下一轮 diff 的基线可达
     if (!advancedToMain) await restoreBaseline()
+    // The PR owns its commits once pushed; the local temp ref must not survive,
+    // otherwise every cycle leaves another sync/* branch behind.
+    await dropTempBranch()
   }
 }
 
