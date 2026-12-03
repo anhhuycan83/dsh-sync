@@ -43,7 +43,7 @@ const { homedir, hostname } = require('node:os')
 const { createWebdavClient } = require('./webdav.js')
 const { localMirrorSwap } = require('./backup.js')
 const { resolveToken, validateTokenPatch } = require('./token.js')
-const { assertSafeExportText, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError } = require('./export-secret-guard.js')
+const { assertSafeExportBytes, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError } = require('./export-secret-guard.js')
 // settings 服务要求 schemastery schema（可调用 + toJSON；zod 不兼容，register 会抛错被吞）。
 // 宿主沙箱内解析打包依赖可能抛 ERR_INTERNAL_ASSERTION（.pnpm 软链），因此按候选次序
 // 找一个真正可用的副本：插件自身依赖 → dsh 全局安装 → 宿主进程里已加载的副本 →
@@ -907,27 +907,31 @@ async function ensureShadowRepo(binary, eff, repoDir) {
 
 // ── Three-way push: local deltas → branch → PR → merge | conflict ──
 
-async function readGitObjectText(binary, repoDir, objectId, type = 'blob') {
-  const blob = await new Promise((resolve, reject) => {
+async function readGitObjectBytes(binary, repoDir, objectId, type = 'blob') {
+  return new Promise((resolve, reject) => {
     execFile(binary, ['cat-file', type, objectId], { cwd: repoDir, encoding: null, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => error ? reject(new ExportSecretGuardError([{ code: 'read-error' }])) : resolve(stdout))
   })
-  if (blob.includes(0)) throw new ExportSecretGuardError([{ code: 'binary-not-inspected' }])
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(blob) }
-  catch { throw new ExportSecretGuardError([{ code: 'invalid-utf8' }]) }
 }
 
-async function readStagedTextFiles(binary, repoDir) {
+async function assertSafeStagedFiles(binary, repoDir, options) {
   // Only entries still present in the index have blobs; deletions are safe.
   const raw = await gitExec(binary, ['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z', '--no-renames'], repoDir)
-  const out = []
-  for (const relPath of raw.split('\0').filter(Boolean)) {
-    assertSafeExportPath(relPath)
+  const paths = raw.split('\0').filter(Boolean)
+  const maxFiles = options.maxFiles ?? 100000, maxTotal = options.maxTotalBytes ?? 512 * 1024 * 1024
+  if (!Number.isSafeInteger(maxFiles) || maxFiles <= 0 || !Number.isSafeInteger(maxTotal) || maxTotal <= 0) throw new TypeError('Invalid guard limits')
+  if (paths.length > maxFiles) throw new ExportSecretGuardError([{ code: 'file-count-limit' }])
+  let total = 0
+  for (const relPath of paths) {
+    assertSafeExportPath(relPath, options)
     const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', relPath], repoDir)
     const match = entry.match(/^(\d+) ([0-9a-f]+) 0\t/)
     if (!match || !/^100(?:644|755)$/.test(match[1])) throw new ExportSecretGuardError([{ code: 'unsupported-file-type' }])
-    out.push(await readGitObjectText(binary, repoDir, match[2]))
+    const remaining = maxTotal - total
+    const data = await readGitObjectBytes(binary, repoDir, match[2])
+    if (remaining < 0 || (remaining === 0 && data.length !== 0)) throw new ExportSecretGuardError([{ code: 'size-limit' }])
+    const scanned = assertSafeExportBytes(data, { ...options, maxTotalBytes: remaining })
+    total += scanned.bytesScanned
   }
-  return out
 }
 
 // Inspect every blob in commits that the remote branch does not already have.
@@ -953,11 +957,19 @@ async function assertSafeNewGitHistory(binary, repoDir, excludeRef, options) {
   })
   const lines = metadata.split(/\r?\n/).filter(Boolean)
   if (lines.length !== ids.length) throw new ExportSecretGuardError([{ code: 'read-error' }])
+  const maxFiles = options.maxFiles ?? 100000, maxTotal = options.maxTotalBytes ?? 512 * 1024 * 1024
+  if (!Number.isSafeInteger(maxFiles) || maxFiles <= 0 || !Number.isSafeInteger(maxTotal) || maxTotal <= 0) throw new TypeError('Invalid guard limits')
+  let count = 0, total = 0
   for (const line of lines) {
     const match = line.match(/^([0-9a-f]{40,64}) (commit|tree|blob|tag)$/)
     if (!match) throw new ExportSecretGuardError([{ code: 'read-error' }])
     if (match[2] === 'blob' || match[2] === 'commit' || match[2] === 'tag') {
-      assertSafeExportText(await readGitObjectText(binary, repoDir, match[1], match[2]), options)
+      if (++count > maxFiles) throw new ExportSecretGuardError([{ code: 'file-count-limit' }])
+      const remaining = maxTotal - total
+      const data = await readGitObjectBytes(binary, repoDir, match[1], match[2])
+      if (remaining < 0 || (remaining === 0 && data.length !== 0)) throw new ExportSecretGuardError([{ code: 'size-limit' }])
+      const scanned = assertSafeExportBytes(data, { ...options, maxTotalBytes: remaining })
+      total += scanned.bytesScanned
     }
   }
   // Filename checks apply to every newly introduced tree, even if a later
@@ -975,7 +987,7 @@ async function assertSafeNewGitHistory(binary, repoDir, excludeRef, options) {
         : ['diff-tree', '--root', '-r', '--no-commit-id', '--no-renames', '--diff-filter=ACMRT', '-z', '--name-only', commit]
       const names = await gitExec(binary, args, repoDir)
       for (const name of names.split('\0').filter(Boolean)) {
-        assertSafeExportPath(name)
+        assertSafeExportPath(name, options)
         const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', commit, '--', name], repoDir)
         const match = entry.match(/^(\d+) (\w+) [0-9a-f]+\t/)
         if (!match || match[2] !== 'blob' || !/^100(?:644|755)$/.test(match[1])) throw new ExportSecretGuardError([{ code: 'unsupported-file-type' }])
@@ -1073,8 +1085,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     return { pushed: false, nothingToCommit: true }
   }
   try {
-    const stagedFiles = await readStagedTextFiles(binary, repoDir)
-    for (const text of stagedFiles) assertSafeExportText(text, exportGuardOptions)
+    await assertSafeStagedFiles(binary, repoDir, exportGuardOptions)
     await git(['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `sync ${instanceId} ${new Date().toISOString()}`])
     // Hooks may alter the commit after the index preflight; inspect committed
     // history as well before transferring objects to the remote.
@@ -1564,8 +1575,7 @@ async function promoteSnapshotToCloud(binary, eff, { repoDir, instanceId, state,
     return { promoted: false, nothingToCommit: true }
   }
   try {
-    const stagedFiles = await readStagedTextFiles(binary, repoDir)
-    for (const text of stagedFiles) assertSafeExportText(text, exportGuardOptions)
+    await assertSafeStagedFiles(binary, repoDir, exportGuardOptions)
     await gitExec(binary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `snapshot ${instanceId} ${snapName}`], repoDir)
     await assertSafeNewGitHistory(binary, repoDir, hasRemote ? cleanBase : null, exportGuardOptions)
   } catch (error) {

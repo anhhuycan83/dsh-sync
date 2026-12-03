@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import zlib from 'node:zlib'
 
 const { __internals: I } = createRequire(import.meta.url)('../src/index.js')
 const git = (args, cwd) => new Promise((resolve, reject) => {
@@ -88,6 +89,32 @@ test('an empty remote never receives a previously rejected commit on retry', asy
     assert.ok(!history.includes(token), 'rejected history must never reach the remote')
   } finally { await rm(tmp, { recursive: true, force: true }) }
 })
+
+test('compressed session export scans content and blocks hidden secrets', { skip: typeof zlib.zstdCompressSync !== 'function' }, async () => localRepo(async ({ tmp, remote, repoDir }) => {
+  const sessions = join(tmp, 'sessions', 'project', 'session')
+  await mkdir(sessions, { recursive: true })
+  const target = join(sessions, 'session.v4.jsonl.zstd')
+  const secret = 'synthetic-session-token-opaque-42'
+  await writeFile(target, zlib.zstdCompressSync(Buffer.from('{"role":"user","content":"safe session"}\n')))
+  const eff = { repoUrl: remote, branch: 'main', token: secret, syncSessions: true, sessionsStrategy: 'union' }
+  const opts = { repoDir, instanceId: 'zstd', state: {}, logger: { warn() {} }, roots: { sessions: join(tmp, 'sessions') }, exportGuardOptions: { knownSecrets: [secret] } }
+  assert.equal((await I.runPush('git', eff, opts)).pushed, true)
+  const before = (await git(['--git-dir', remote, 'rev-parse', 'main'])).trim()
+  const secretName = join(sessions, secret + '.txt')
+  await writeFile(secretName, 'safe')
+  await assert.rejects(I.runPush('git', eff, opts), error => error.code === 'DSH_SYNC_EXPORT_BLOCKED')
+  assert.equal((await git(['--git-dir', remote, 'rev-parse', 'main'])).trim(), before)
+  await rm(secretName)
+  await writeFile(target, zlib.zstdCompressSync(Buffer.from('a'.repeat(80))))
+  await writeFile(join(sessions, 'another.zstd'), zlib.zstdCompressSync(Buffer.from('b'.repeat(80))))
+  await assert.rejects(I.runPush('git', eff, { ...opts, exportGuardOptions: { knownSecrets: [secret], maxFileBytes: 128, maxTotalBytes: 150 } }), error => error.code === 'DSH_SYNC_EXPORT_BLOCKED')
+  assert.equal((await git(['--git-dir', remote, 'rev-parse', 'main'])).trim(), before)
+  await rm(join(sessions, 'another.zstd'))
+  await writeFile(target, zlib.zstdCompressSync(Buffer.from(`{"role":"user","content":"${secret}"}\n`)))
+  await assert.rejects(I.runPush('git', eff, opts), error => error.code === 'DSH_SYNC_EXPORT_BLOCKED')
+  assert.equal((await git(['--git-dir', remote, 'rev-parse', 'main'])).trim(), before)
+  assert.equal((await git(['status', '--porcelain'], repoDir)).trim(), '')
+}))
 
 test('conflict finalization rejects a credential in new commit metadata', async () => localRepo(async ({ remote, repoDir }) => {
   const branch = 'sync/test/1'

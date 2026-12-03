@@ -101,6 +101,16 @@ test('fails closed on sensitive filenames, even if empty', () => withTree(async 
   await assert.rejects(assertSafeExportTree(root), e => e.findings.some(x => x.code === 'sensitive-filename'))
 }))
 
+test('rejects configured secrets in names without revealing the name', () => withTree(async root => {
+  const secret = 'synthetic-name-secret'
+  await write(root, `nested/${secret}/safe.txt`, 'safe')
+  await assert.rejects(assertSafeExportTree(root, { knownSecrets: [secret] }), error => {
+    assert.ok(error.findings.some(x => x.code === 'known-secret'))
+    assert.ok(!JSON.stringify(error).includes(secret))
+    return true
+  })
+}))
+
 test('rejects symlinks without following outside staging tree', () => withTree(async root => {
   try { await symlink(join(root, 'missing-target'), join(root, 'link'), 'file') } catch (e) {
     if (e.code === 'EPERM' || e.code === 'EACCES') return

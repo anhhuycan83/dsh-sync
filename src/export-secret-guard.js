@@ -16,16 +16,19 @@
  *
  * Findings contain paths/lines and category codes ONLY, never matched values or
  * arbitrary field names. Errors are intentionally sanitized, including I/O.
- * Binary files, links, special files, invalid UTF-8 and inspection limits are
- * rejected rather than silently skipped. Operate on an immutable staging tree;
+ * Zstd is decompressed with strict size, frame and window limits before scanning.
+ * Other binary files, links, special files, invalid UTF-8 and inspection limits
+ * are rejected rather than silently skipped. Operate on an immutable staging tree;
  * this preflight alone cannot prevent changes after it has completed (TOCTOU).
  */
 
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { TextDecoder } = require('node:util')
+const zlib = require('node:zlib')
 
 const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024
+const DEFAULT_MAX_EXPANDED_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_FILES = 100000
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 const SECRET_KEY = /^(?:(?:.*[-_.\s])?(?:access[-_.\s]?token|refresh[-_.\s]?token|auth[-_.\s]?token|api[-_.\s]?key|secret[-_.\s]?key|client[-_.\s]?secret|private[-_.\s]?key|password|passwd|passphrase|token|secret|authorization|credential|credentials))$/i
@@ -58,7 +61,58 @@ function normalizeOptions(options) {
     if (!Number.isSafeInteger(value) || value <= 0) throw new TypeError(`Invalid ${key}`)
     return value
   }
-  return { secrets, maxFileBytes: limit('maxFileBytes', DEFAULT_MAX_FILE_BYTES), maxFiles: limit('maxFiles', DEFAULT_MAX_FILES), maxTotalBytes: limit('maxTotalBytes', DEFAULT_MAX_TOTAL_BYTES) }
+  return { secrets, maxFileBytes: limit('maxFileBytes', DEFAULT_MAX_FILE_BYTES), maxExpandedBytes: limit('maxExpandedBytes', options.maxFileBytes === undefined ? DEFAULT_MAX_EXPANDED_BYTES : options.maxFileBytes), maxFiles: limit('maxFiles', DEFAULT_MAX_FILES), maxTotalBytes: limit('maxTotalBytes', DEFAULT_MAX_TOTAL_BYTES) }
+}
+
+// A decoder can allocate its advertised history window independently of its
+// output length. Cap both; frames requiring a larger window fail closed.
+const ZSTD_MAGIC = 0xfd2fb528
+const ZSTD_WINDOW_LOG_MAX = 24
+const ZSTD_MAX_FRAMES = 16384
+
+/** Decode raw export bytes; only zstd frames are allowed as compressed input. */
+function decodeExportBytes(data, maxOutputBytes) {
+  let decoded = data
+  if (data.length >= 4 && data.readUInt32LE(0) === ZSTD_MAGIC) {
+    if (typeof zlib.zstdDecompressSync !== 'function' || !Number.isInteger(zlib.constants.ZSTD_d_windowLogMax)) {
+      throw new ExportSecretGuardError([{ code: 'zstd-unavailable' }])
+    }
+    const chunks = []
+    let offset = 0
+    let total = 0
+    let frames = 0
+    while (offset < data.length) {
+      if (++frames > ZSTD_MAX_FRAMES) throw new ExportSecretGuardError([{ code: 'size-limit' }])
+      // Do not accept skippable frames or arbitrary trailers: they can contain
+      // uninspected bytes. Check every frame, not just the first magic number.
+      if (data.length - offset < 4 || data.readUInt32LE(offset) !== ZSTD_MAGIC) {
+        throw new ExportSecretGuardError([{ code: 'invalid-zstd' }])
+      }
+      let result
+      try {
+        result = zlib.zstdDecompressSync(data.subarray(offset), {
+          info: true,
+          // Node rejects zero; decompress at most one byte to detect overflow.
+          maxOutputLength: Math.max(1, maxOutputBytes - total),
+          params: { [zlib.constants.ZSTD_d_windowLogMax]: ZSTD_WINDOW_LOG_MAX },
+        })
+      } catch (error) {
+        throw new ExportSecretGuardError([{ code: error && error.code === 'ERR_BUFFER_TOO_LARGE' ? 'size-limit' : 'invalid-zstd' }])
+      }
+      const consumed = result && result.engine && result.engine.bytesWritten
+      if (!result || !Buffer.isBuffer(result.buffer) || !Number.isSafeInteger(consumed) || consumed <= 0 || consumed > data.length - offset) {
+        throw new ExportSecretGuardError([{ code: 'invalid-zstd' }])
+      }
+      total += result.buffer.length
+      if (total > maxOutputBytes) throw new ExportSecretGuardError([{ code: 'size-limit' }])
+      chunks.push(result.buffer)
+      offset += consumed
+    }
+    decoded = Buffer.concat(chunks, total)
+  }
+  if (decoded.includes(0)) throw new ExportSecretGuardError([{ code: 'binary-not-inspected' }])
+  try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(decoded), expandedBytes: decoded.length } }
+  catch { throw new ExportSecretGuardError([{ code: 'invalid-utf8' }]) }
 }
 
 function lineAt(text, index) {
@@ -73,11 +127,24 @@ function isEmptyValue(value) {
   return /^(?:["']{2}|null|~|\[[ \t]*\]|\{[ \t]*\})[ \t]*(?:[,}\]#\r\n]|$)/i.test(value) || /^(?:#.*)?(?:\r?\n|$)/.test(value)
 }
 
+function inspectTextPatterns(text, secrets) {
+  const codes = []
+  if (secrets.some(secret => text.includes(secret))) codes.push('known-secret')
+  for (const [pattern, code] of [[KNOWN_TOKEN, 'token-pattern'], [AUTH_VALUE, 'authorization'], [URL_WITH_USERINFO, 'url-credentials'], [PEM_PRIVATE, 'private-key']]) {
+    pattern.lastIndex = 0
+    if (pattern.test(text)) codes.push(code)
+    pattern.lastIndex = 0
+  }
+  return codes
+}
+
 function inspectText(text, secrets) {
   const findings = []
+  const unique = new Set()
   const add = (code, index) => {
-    const line = lineAt(text, index)
-    if (!findings.some(f => f.code === code && f.line === line)) findings.push({ code, line })
+    if (findings.length >= 100) return
+    const line = lineAt(text, index), key = code + ':' + line
+    if (!unique.has(key)) { unique.add(key); findings.push({ code, line }) }
   }
   for (const secret of secrets) {
     let index = text.indexOf(secret)
@@ -89,36 +156,48 @@ function inspectText(text, secrets) {
       if (index !== -1) add('known-secret', index)
     }
   }
-  // Decode JSON string escapes for field names and values (e.g. to\\u006ben).
-  // This pass is intentionally supplementary: JSON parse errors fall through
-  // to the conservative YAML/text scan, not an assertion that YAML is valid.
-  try {
-    const parsed = JSON.parse(text)
+  // Decode JSON string escapes, including independent JSONL records used by
+  // sessions. Every decoded string still receives all content-pattern checks.
+  const inspectJson = (parsed, offset) => {
     const pending = [parsed]
     while (pending.length) {
       const value = pending.pop()
+      if (typeof value === 'string') {
+        const nested = inspectTextPatterns(value, secrets)
+        for (const code of nested) add(code, offset)
+        continue
+      }
       if (!value || typeof value !== 'object') continue
       for (const [key, child] of Object.entries(value)) {
+        for (const code of inspectTextPatterns(key, secrets)) add(code, offset)
         const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-        if (SECRET_KEY.test(normalized) && child !== '' && child !== null && !(Array.isArray(child) && child.length === 0) && !(child && typeof child === 'object' && Object.keys(child).length === 0)) add('secret-field', 0)
-        if (typeof child === 'string') {
-          if (secrets.some(secret => child.includes(secret))) add('known-secret', 0)
-          if (URL_WITH_USERINFO.test(child)) add('url-credentials', 0)
-          URL_WITH_USERINFO.lastIndex = 0
-        } else if (child && typeof child === 'object') pending.push(child)
+        if (SECRET_KEY.test(normalized) && child !== '' && child !== null && !(Array.isArray(child) && child.length === 0) && !(child && typeof child === 'object' && Object.keys(child).length === 0)) add('secret-field', offset)
+        if (child && typeof child === 'object' || typeof child === 'string') pending.push(child)
       }
     }
-  } catch {}
+  }
+  try { inspectJson(JSON.parse(text), 0) }
+  catch {
+    let offset = 0
+    while (offset < text.length && findings.length < 100) {
+      let end = text.indexOf('\n', offset)
+      if (end < 0) end = text.length
+      const line = text.slice(offset, end)
+      const first = line.trimStart()[0]
+      if (first === '{' || first === '[' || first === '"') { try { inspectJson(JSON.parse(line), offset) } catch {} }
+      offset = end + 1
+    }
+  }
   ASSIGNMENT.lastIndex = 0
   let match
-  while ((match = ASSIGNMENT.exec(text))) {
+  while (findings.length < 100 && (match = ASSIGNMENT.exec(text))) {
     const key = match[1] || match[2] || match[3]
     const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
     if (SECRET_KEY.test(normalized) && !isEmptyValue(text.slice(ASSIGNMENT.lastIndex))) add('secret-field', match.index)
   }
   for (const [pattern, code] of [[KNOWN_TOKEN, 'token-pattern'], [AUTH_VALUE, 'authorization'], [URL_WITH_USERINFO, 'url-credentials'], [PEM_PRIVATE, 'private-key']]) {
     pattern.lastIndex = 0
-    while ((match = pattern.exec(text))) add(code, match.index)
+    while (findings.length < 100 && (match = pattern.exec(text))) add(code, match.index)
   }
   return { ok: findings.length === 0, findings }
 }
@@ -138,8 +217,20 @@ function assertSafeExportText(text, options) {
   return { ok: true }
 }
 
+/** Scan bytes from a staged file or Git object, without exposing their content. */
+function assertSafeExportBytes(data, options) {
+  if (!Buffer.isBuffer(data)) throw new TypeError('data must be a Buffer')
+  if (data.length === 0 && options && options.maxTotalBytes === 0) { normalizeOptions({ ...options, maxTotalBytes: 1 }); return { ok: true, bytesScanned: 0 } }
+  const { secrets, maxFileBytes, maxExpandedBytes, maxTotalBytes } = normalizeOptions(options)
+  if (data.length > maxFileBytes || data.length > maxTotalBytes) throw new ExportSecretGuardError([{ code: 'size-limit' }])
+  const { text, expandedBytes } = decodeExportBytes(data, Math.min(maxExpandedBytes, maxTotalBytes))
+  const result = inspectText(text, secrets)
+  if (!result.ok) throw new ExportSecretGuardError(result.findings)
+  return { ok: true, bytesScanned: Math.max(data.length, expandedBytes) }
+}
+
 async function assertSafeExportTree(root, options) {
-  const { secrets, maxFileBytes, maxFiles, maxTotalBytes } = normalizeOptions(options)
+  const { secrets, maxFileBytes, maxExpandedBytes, maxFiles, maxTotalBytes } = normalizeOptions(options)
   if (typeof root !== 'string' || !root) throw new TypeError('root must be a non-empty path')
   const findings = []
   let filesScanned = 0
@@ -147,7 +238,6 @@ async function assertSafeExportTree(root, options) {
   // Paths are intentionally not included in diagnostics: filenames can contain
   // secrets. The index is enough to signal category without leaking content.
   const fail = code => { findings.push({ code }) }
-  const decoder = new TextDecoder('utf-8', { fatal: true })
   async function visit(current) {
     let info
     try { info = await fs.lstat(current) } catch { fail('read-error'); return }
@@ -158,6 +248,8 @@ async function assertSafeExportTree(root, options) {
       entries.sort()
       for (const entry of entries) {
         if (findings.length >= 100) { fail('findings-limit'); return }
+        try { assertSafeExportPath(entry, options) }
+        catch (error) { if (error instanceof ExportSecretGuardError) findings.push(...error.findings); else fail('read-error'); continue }
         await visit(path.join(current, entry))
       }
       return
@@ -170,10 +262,17 @@ async function assertSafeExportTree(root, options) {
     try { data = await fs.readFile(current) } catch { fail('read-error'); return }
     if (data.length > maxFileBytes || data.length + bytesScanned > maxTotalBytes) { fail('size-limit'); return }
     bytesScanned += data.length
-    if (data.includes(0)) { fail('binary-not-inspected'); return }
-    let text
-    try { text = decoder.decode(data) } catch { fail('invalid-utf8'); return }
-    const result = inspectText(text, secrets)
+    let decoded
+    try { decoded = decodeExportBytes(data, Math.min(maxExpandedBytes, maxTotalBytes - (bytesScanned - data.length))) }
+    catch (error) {
+      if (error instanceof ExportSecretGuardError) findings.push(...error.findings)
+      else fail('read-error')
+      return
+    }
+    // Count expanded content instead of compressed bytes for the aggregate
+    // bound, while retaining the original on-disk size checks above.
+    bytesScanned += Math.max(0, decoded.expandedBytes - data.length)
+    const result = inspectText(decoded.text, secrets)
     findings.push(...result.findings)
   }
   await visit(root)
@@ -181,9 +280,17 @@ async function assertSafeExportTree(root, options) {
   return { ok: true, filesScanned }
 }
 
-function assertSafeExportPath(filePath) {
-  const name = String(filePath).split(/[\\/]/).pop()
-  if (SECRET_FILENAME.test(name)) throw new ExportSecretGuardError([{ code: 'sensitive-filename' }])
+function assertSafeExportPath(filePath, options) {
+  const components = String(filePath).split(/[\\/]/)
+  const { secrets } = normalizeOptions(options)
+  for (const part of components) {
+    if (SECRET_FILENAME.test(part)) throw new ExportSecretGuardError([{ code: 'sensitive-filename' }])
+    for (const secret of secrets) {
+      for (const value of new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])) {
+        if (value && part.includes(value)) throw new ExportSecretGuardError([{ code: 'known-secret' }])
+      }
+    }
+  }
 }
 
-module.exports = { inspectExportText, assertSafeExportText, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError }
+module.exports = { inspectExportText, assertSafeExportText, assertSafeExportBytes, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError }
