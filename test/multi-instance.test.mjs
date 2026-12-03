@@ -64,7 +64,7 @@ async function driveSync(r) {
     })
     .filter(Boolean)
   const both = [...fresh, ...pendings]
-  const push = await I.runPush('git', r.eff, { repoDir: r.repoDir, instanceId: r.state.instanceId, state: r.state, logger: silent, roots: r.roots, preserve: both.map(f => f.shadowPath) })
+  const push = await I.runPush('git', r.eff, { repoDir: r.repoDir, instanceId: r.state.instanceId, state: r.state, logger: silent, roots: r.roots, preserve: both.map(f => f.shadowPath), exportGuardOptions: { knownSecrets: [] } })
   // 模拟 GitCode 的 PR 合并：runPush 在非 GitCode 远端只推分支（prSkipped），
   // 这里把分支快进为 hub main，等价于 PR 被合并
   if (push.pushed && push.prSkipped && r.state.lastPushedBranch) {

@@ -78,7 +78,7 @@ async function driveSync(r) {
     })
     .filter(Boolean)
   const both = [...fresh, ...pendings]
-  const push = await I.runPush('git', r.eff, { repoDir: r.repoDir, instanceId: r.state.instanceId, state: r.state, logger: silent, roots: r.roots, preserve: both.map(f => f.shadowPath) })
+  const push = await I.runPush('git', r.eff, { repoDir: r.repoDir, instanceId: r.state.instanceId, state: r.state, logger: silent, roots: r.roots, preserve: both.map(f => f.shadowPath), exportGuardOptions: { knownSecrets: [] } })
   if (push.pushed && push.prSkipped && r.state.lastPushedBranch) {
     await sh(['fetch', r.eff.repoUrl, r.state.lastPushedBranch], r.repoDir).catch(() => {})
     await sh(['push', r.eff.repoUrl, 'FETCH_HEAD:main'], r.repoDir).catch(() => {})

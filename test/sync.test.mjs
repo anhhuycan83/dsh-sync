@@ -255,14 +255,12 @@ test('runPush: mirrors live → branch → PR → merge (mocked REST)', async ()
       repoDir, instanceId: state.instanceId, state,
       logger: { warn: () => {}, info: () => {} }, roots,
     })
-    // pushed (local non-GitCode remote → branch only, PR skipped)
+    // Non-provider remotes push directly to the configured branch.
     assert.equal(result.pushed, true)
-    assert.equal(result.prSkipped, true)
-    // branch name follows the instance-id pattern
-    assert.ok(state.lastPushedBranch.startsWith('sync/testhost-abc12345/'), state.lastPushedBranch)
-    // the branch was actually pushed to the bare remote
+    assert.equal(result.branch, 'main')
+    assert.equal(state.lastPushedBranch, 'main')
     const ls = await sh(['ls-remote', bareRepo], tmp)
-    assert.ok(ls.includes('sync/testhost-abc12345/'), 'branch pushed to remote')
+    assert.ok(ls.includes('refs/heads/main'), 'main pushed to remote')
     // the live files landed in that branch's tree
     const blob = await new Promise((res, rej) => execFile('git', ['show', `${state.lastPushedBranch}:skills/dsh/foo/SKILL.md`], { cwd: repoDir }, (e, o) => e ? rej(e) : res(String(o))))
     assert.ok(blob.includes('# foo'), 'live skill content committed to branch')
@@ -745,6 +743,37 @@ test('strategy backup: push lands in backup/<instanceId>/, never overwrites shar
   }
 })
 
+test('Git export permits deletion and rename but blocks sensitive filenames', async () => {
+  const tmp = await mkdtemp()
+  const repoDir = join(tmp, 'repo'), live = join(tmp, 'live')
+  try {
+    const bareRepo = await mkRepo(tmp)
+    const skillDir = join(live, '.dsh', 'skills', 'x')
+    await fsp.mkdir(skillDir, { recursive: true })
+    await fsp.writeFile(join(skillDir, 'SKILL.md'), 'base\n')
+    const eff = { repoUrl: bareRepo, branch: 'main', gitBinary: 'git', syncSkills: true, token: '' }
+    const state = { instanceId: 'deletion-test' }
+    await I.ensureShadowRepo('git', eff, repoDir)
+    state.lastSyncedCommit = await I.gitCurrentCommit('git', repoDir)
+    await fsp.rename(join(skillDir, 'SKILL.md'), join(skillDir, 'renamed.md'))
+    const opts = { repoDir, instanceId: state.instanceId, state, logger: { warn() {} }, roots: STRAT_ROOTS(live), exportGuardOptions: { knownSecrets: [] } }
+    assert.equal((await I.runPush('git', eff, opts)).pushed, true)
+    const tree = await sh(['--git-dir', bareRepo, 'ls-tree', '-r', '--name-only', 'main'], tmp)
+    assert.ok(tree.includes('skills/dsh/x/renamed.md'))
+    assert.ok(!tree.includes('skills/dsh/x/SKILL.md'))
+    const before = (await sh(['--git-dir', bareRepo, 'rev-parse', 'main'], tmp)).trim()
+    await fsp.writeFile(join(skillDir, '.env'), 'not a secret\n')
+    await assert.rejects(I.runPush('git', eff, opts), e => e.code === 'DSH_SYNC_EXPORT_BLOCKED')
+    assert.equal((await sh(['--git-dir', bareRepo, 'rev-parse', 'main'], tmp)).trim(), before)
+    assert.equal((await sh(['rev-parse', 'HEAD'], repoDir)).trim(), before, 'shadow returns to the remote baseline after a block')
+    assert.equal((await sh(['status', '--porcelain'], repoDir)).trim(), '', 'blocked index and worktree are clean')
+    await fsp.rm(join(skillDir, '.env'))
+    await fsp.writeFile(join(skillDir, 'renamed.md'), 'safe retry\n')
+    await fsp.writeFile(join(skillDir, '[glob].md'), 'literal filename\n')
+    assert.equal((await I.runPush('git', eff, opts)).pushed, true, 'clean retry and literal Git pathspec succeed')
+  } finally { await fsp.rm(tmp, { recursive: true, force: true }) }
+})
+
 // ── Snapshots: local-first, cloud on explicit opt-in ─────────────────────
 
 test('snapshotMirrorSpec + sanitizeSnapshotName', () => {
@@ -784,7 +813,14 @@ test('promoteSnapshotToCloud: bare remote gets snapshot tree on pushed branch', 
   const state = { instanceId: 'testhost-snap' }
   try {
     await I.ensureShadowRepo('git', { repoUrl: bareRepo, branch: 'main', gitBinary: 'git', token: '' }, repoDir)
-    const r = await I.promoteSnapshotToCloud('git', eff, { repoDir, instanceId: state.instanceId, state, logger: { warn: () => {} } }, 'manual-v1', srcDir)
+    const opts = { repoDir, instanceId: state.instanceId, state, logger: { warn: () => {} }, exportGuardOptions: { knownSecrets: [] } }
+    const before = (await sh(['rev-parse', 'HEAD'], repoDir)).trim()
+    await fsp.writeFile(join(srcDir, 'settings', 'settings.yaml'), 'token: old-fake-secret\n')
+    await assert.rejects(I.promoteSnapshotToCloud('git', eff, opts, 'manual-v1', srcDir), e => e.code === 'DSH_SYNC_EXPORT_BLOCKED')
+    assert.equal((await sh(['rev-parse', 'HEAD'], repoDir)).trim(), before)
+    assert.equal((await sh(['status', '--porcelain'], repoDir)).trim(), '')
+    await fsp.writeFile(join(srcDir, 'settings', 'settings.yaml'), 'provider: snap\n')
+    const r = await I.promoteSnapshotToCloud('git', eff, opts, 'manual-v1', srcDir)
     assert.equal(r.promoted, true)
     assert.equal(r.prSkipped, true, 'non-GitCode remote pushes branch directly')
     const blob = await new Promise((res, rej) => execFile('git', ['show', `${r.branch}:backup/testhost-snap/snapshots/manual-v1/settings/settings.yaml`], { cwd: repoDir }, (e, o) => e ? rej(e) : res(String(o))))

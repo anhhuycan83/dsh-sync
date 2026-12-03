@@ -34,7 +34,7 @@
  * cannot auto-resolve stay open as PRs.
  */
 
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const fsP = require('node:fs/promises')
 const fsSync = require('node:fs')
@@ -42,6 +42,8 @@ const { join, relative, resolve, sep } = require('node:path')
 const { homedir, hostname } = require('node:os')
 const { createWebdavClient } = require('./webdav.js')
 const { localMirrorSwap } = require('./backup.js')
+const { resolveToken, validateTokenPatch } = require('./token.js')
+const { assertSafeExportText, assertSafeExportTree, assertSafeExportPath, ExportSecretGuardError } = require('./export-secret-guard.js')
 // settings 服务要求 schemastery schema（可调用 + toJSON；zod 不兼容，register 会抛错被吞）。
 // 宿主沙箱内解析打包依赖可能抛 ERR_INTERNAL_ASSERTION（.pnpm 软链），因此按候选次序
 // 找一个真正可用的副本：插件自身依赖 → dsh 全局安装 → 宿主进程里已加载的副本 →
@@ -195,7 +197,9 @@ const DEFAULT_SYNC_SETTINGS = {
   repoUrl: '',
   branch: 'main',
   gitBinary: 'git',
-  token: '',                  // 写入 baseSettings 供 cordis.patch.yml config.sync.token 传入
+  token: '',                  // legacy plaintext compatibility; avoid in security mode
+  tokenRef: '',               // security mode defaults to DSH_SYNC_GIT_TOKEN
+  securityMode: false,        // reject plaintext writes and never use plaintext fallback
   autoSync: true,
   syncOnStartup: false,
   intervalMinutes: 30,
@@ -266,6 +270,8 @@ function syncSettingsSchema(S) {
     localEnabled: S.boolean(),
     localDir: S.string(),
     token: S.string(),
+    tokenRef: S.string(),
+    securityMode: S.boolean(),
   })
 }
 // 降级值必须是 undefined 而非 null：宿主 settings 的 schema() 只排除 undefined，
@@ -547,10 +553,14 @@ function parseRepoUrl(url) {
   }
   let host = '', pathname = ''
   try {
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^git@[^:]+:/.test(raw)) throw new Error('local path')
     const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : raw.replace(/^git@([^:]+):/, 'https://$1/'))
     host = u.hostname.toLowerCase()
     pathname = u.pathname
   } catch {
+    // Only inspect path-like inputs containing a known host (e.g. '/tmp/gitcode.com/o/r.git').
+    const localPath = !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^git@[^:]+:/.test(raw)
+    if (localPath && !/[\\/](?:gitcode\.(?:com|net)|gitee\.com)[\\/]/i.test(raw)) return null
     // 不是可解析的 URL：按「路径里嵌着 known host」扫（旧版宽松正则的等价物）
     const m = raw.match(/(?:^|\/)(gitcode\.(?:com|net)|gitee\.com)\/([^/]+)\/([^/?.]+?)(?:\.git)?(?:[/?#]|$)/i)
     if (!m) return null
@@ -897,26 +907,107 @@ async function ensureShadowRepo(binary, eff, repoDir) {
 
 // ── Three-way push: local deltas → branch → PR → merge | conflict ──
 
-async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots, preserve }) {
-  const remote = await ensureShadowRepo(binary, eff, repoDir)
+async function readGitObjectText(binary, repoDir, objectId, type = 'blob') {
+  const blob = await new Promise((resolve, reject) => {
+    execFile(binary, ['cat-file', type, objectId], { cwd: repoDir, encoding: null, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => error ? reject(new ExportSecretGuardError([{ code: 'read-error' }])) : resolve(stdout))
+  })
+  if (blob.includes(0)) throw new ExportSecretGuardError([{ code: 'binary-not-inspected' }])
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(blob) }
+  catch { throw new ExportSecretGuardError([{ code: 'invalid-utf8' }]) }
+}
+
+async function readStagedTextFiles(binary, repoDir) {
+  // Only entries still present in the index have blobs; deletions are safe.
+  const raw = await gitExec(binary, ['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z', '--no-renames'], repoDir)
+  const out = []
+  for (const relPath of raw.split('\0').filter(Boolean)) {
+    assertSafeExportPath(relPath)
+    const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', relPath], repoDir)
+    const match = entry.match(/^(\d+) ([0-9a-f]+) 0\t/)
+    if (!match || !/^100(?:644|755)$/.test(match[1])) throw new ExportSecretGuardError([{ code: 'unsupported-file-type' }])
+    out.push(await readGitObjectText(binary, repoDir, match[2]))
+  }
+  return out
+}
+
+// Inspect every blob in commits that the remote branch does not already have.
+// A later commit may delete a secret, but Git would still transfer its history.
+async function assertSafeNewGitHistory(binary, repoDir, excludeRef, options) {
+  const args = ['rev-list', '--objects', '--no-object-names', 'HEAD']
+  if (excludeRef) args.push('^' + excludeRef)
+  const raw = await gitExec(binary, args, repoDir)
+  const ids = [...new Set(raw.split(/\r?\n/).filter(Boolean))]
+  if (ids.some(id => !/^[0-9a-f]{40,64}$/.test(id))) throw new ExportSecretGuardError([{ code: 'read-error' }])
+  if (ids.length === 0) return
+  // One batch metadata query avoids spawning one Git process per tree/commit.
+  const metadata = await new Promise((resolve, reject) => {
+    const child = spawn(binary, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], { cwd: repoDir, env: { ...process.env, ...(msysPathConvEnv() || {}) }, windowsHide: true })
+    let out = '', failed = false
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => { out += chunk; if (out.length > 16 * 1024 * 1024) { failed = true; child.kill() } })
+    child.stderr.resume()
+    child.on('error', () => { failed = true; reject(new ExportSecretGuardError([{ code: 'read-error' }])) })
+    child.on('close', code => failed || code !== 0 ? reject(new ExportSecretGuardError([{ code: 'read-error' }])) : resolve(out))
+    child.stdin.on('error', () => {})
+    child.stdin.end(ids.join('\n') + '\n')
+  })
+  const lines = metadata.split(/\r?\n/).filter(Boolean)
+  if (lines.length !== ids.length) throw new ExportSecretGuardError([{ code: 'read-error' }])
+  for (const line of lines) {
+    const match = line.match(/^([0-9a-f]{40,64}) (commit|tree|blob|tag)$/)
+    if (!match) throw new ExportSecretGuardError([{ code: 'read-error' }])
+    if (match[2] === 'blob' || match[2] === 'commit' || match[2] === 'tag') {
+      assertSafeExportText(await readGitObjectText(binary, repoDir, match[1], match[2]), options)
+    }
+  }
+  // Filename checks apply to every newly introduced tree, even if a later
+  // commit deleted or renamed the sensitive file.
+  const commits = await gitExec(binary, ['rev-list', 'HEAD', ...(excludeRef ? ['^' + excludeRef] : [])], repoDir)
+  for (const commit of commits.split(/\r?\n/).filter(Boolean)) {
+    // Compare with every parent, including merge commits. Names from earlier
+    // snapshots unrelated to this export are not revalidated as new files.
+    const parentsRaw = (await gitExec(binary, ['rev-list', '--parents', '-n', '1', commit], repoDir)).trim()
+    const parents = parentsRaw.split(/\s+/).slice(1)
+    const comparisons = parents.length ? parents : [null]
+    for (const parent of comparisons) {
+      const args = parent
+        ? ['diff-tree', '-r', '--no-commit-id', '--no-renames', '--diff-filter=ACMRT', '-z', '--name-only', parent, commit]
+        : ['diff-tree', '--root', '-r', '--no-commit-id', '--no-renames', '--diff-filter=ACMRT', '-z', '--name-only', commit]
+      const names = await gitExec(binary, args, repoDir)
+      for (const name of names.split('\0').filter(Boolean)) {
+        assertSafeExportPath(name)
+        const entry = await gitExec(binary, ['--literal-pathspecs', 'ls-tree', '-z', commit, '--', name], repoDir)
+        const match = entry.match(/^(\d+) (\w+) [0-9a-f]+\t/)
+        if (!match || match[2] !== 'blob' || !/^100(?:644|755)$/.test(match[1])) throw new ExportSecretGuardError([{ code: 'unsupported-file-type' }])
+      }
+    }
+  }
+}
+
+async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots, preserve, exportGuardOptions = {} }) {
   const authEnv = gitAuthEnv(eff)
+  const git = (args) => gitExec(binary, args, repoDir)
+  const gitRemote = (args) => gitExec(binary, args, repoDir, authEnv)
+  const remote = await ensureShadowRepo(binary, eff, repoDir)
   const spec = syncSpec(eff, roots, instanceId)
   // 首次接入判定必须在任何基线推进之前读
   const firstJoin = !state.lastSyncedCommit
   let settingsPreserved = false
 
   // 1. fetch origin/main → FETCH_HEAD (canonical baseline)
-  try { await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv) } catch (e) {
+  let fetched = false
+  try { await gitRemote(['fetch', remote, eff.branch]); fetched = true } catch (e) {
     // first-ever push to an empty remote: no main yet, skip fetch
     if (!/could ?n[o']?t find|doesn't exist|no such|unborn|empty/i.test(String(e && e.message))) throw e
   }
 
-  // 2. branch off FETCH_HEAD (or HEAD if remote was empty), reset shadow to it
-  const hasRemote = (await gitExec(binary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false))
+  // Never reuse a stale FETCH_HEAD left by an earlier operation.
+  const hasRemote = fetched && (await git(['rev-parse', '--verify', 'FETCH_HEAD']).then(() => true).catch(() => false))
+  const remoteBase = hasRemote ? (await git(['rev-parse', '--verify', 'FETCH_HEAD'])).trim() : null
   const baseRef = hasRemote ? 'FETCH_HEAD' : 'HEAD'
   const branch = `sync/${instanceId}/${Date.now()}`
   // detach onto base so the working tree reflects the canonical baseline
-  await gitExec(binary, ['checkout', '--detach', baseRef], repoDir).catch(() => {})
+  await git(['checkout', '--detach', baseRef]).catch(() => {})
   // 3. overlay live snapshot onto the baseline: shadow now = baseline + local deltas
   // remote（覆盖·远端为准）组本地是只读镜像：不推送本机版本
   await mirrorLiveToShadow(spec.filter(g => g.strategy !== 'remote'), repoDir)
@@ -928,10 +1019,10 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
     // 自己的 backup/<instanceId>/ 前缀除外——备份就该镜像当前 live，陈旧备份不回魂。
     const ownBackupPrefix = `backup/${instanceId}/`
     let deletedRaw = ''
-    try { deletedRaw = await gitExec(binary, ['diff', '--name-only', '--diff-filter=D', 'FETCH_HEAD'], repoDir) } catch {}
+    try { deletedRaw = await git(['diff', '--name-only', '--diff-filter=D', 'FETCH_HEAD']) } catch {}
     for (const p of deletedRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
       if (p.startsWith(ownBackupPrefix)) continue
-      await gitExec(binary, ['checkout', 'FETCH_HEAD', '--', p], repoDir).catch(() => {})
+      await git(['checkout', 'FETCH_HEAD', '--', p]).catch(() => {})
     }
     // settings.yaml 带各机凭证与模型配置：首次接入若与本机不同，整文件覆盖会在下次
     // pull 时把对端机器的配置整份换掉（实测打挂过对端 LLM 供应商配置）。保留远端
@@ -950,7 +1041,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // 双方都改过的文件不随快照覆盖推送：恢复成远端版本，交给 AI 智能对齐/用户裁决。
   // 否则本分支永远基于 main tip、PR 恒可合并 = 对端改动被静默覆盖（真机实证）。
   for (const p of preserve || []) {
-    await gitExec(binary, ['checkout', 'FETCH_HEAD', '--', p], repoDir).catch(() => {})
+    await git(['checkout', 'FETCH_HEAD', '--', p]).catch(() => {})
   }
 
   // 未合并/异常返回时把影子仓库 HEAD 与基线拉回远端 main：否则 HEAD 停在 sync 分支上，
@@ -958,39 +1049,86 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // （真机实证：基线变成 branch tip 后与远端 main 分叉 → 全库误判 bothModified 挂账）
   let advancedToMain = false
   const restoreBaseline = async () => {
-    await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv).catch(() => {})
-    await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
-    await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
+    await gitRemote(['fetch', remote, eff.branch]).catch(() => {})
+    await git(['checkout', eff.branch]).catch(() => {})
+    await git(['reset', '--hard', 'FETCH_HEAD']).catch(() => {})
     state.lastSyncedCommit = (await gitCurrentCommit(binary, repoDir)) || state.lastSyncedCommit
   }
 
   // 4. commit on a fresh branch
-  await gitExec(binary, ['checkout', '-b', branch], repoDir)
-  await gitExec(binary, ['add', '-A'], repoDir)
-  let commitOk = false
-  try { await gitExec(binary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `sync ${instanceId} ${new Date().toISOString()}`], repoDir); commitOk = true } catch { /* nothing to commit */ }
-  if (!commitOk) { await restoreBaseline(); return { pushed: false, nothingToCommit: true } }
+  await git(['checkout', '-b', branch])
+  await git(['add', '-A'])
+  // Scan the committed index bytes, not mutable live files. This is the exact
+  // tree that would otherwise be committed and pushed.
+  const stagedRaw = await git(['diff', '--cached', '--name-only', '-z'])
+  const allStagedPaths = stagedRaw.split('\0').filter(Boolean)
+  if (allStagedPaths.length === 0) {
+    if (hasRemote) {
+      await git(['checkout', '--detach', 'FETCH_HEAD']).catch(() => {})
+      await git(['checkout', '-B', eff.branch, 'FETCH_HEAD']).catch(() => {})
+      state.lastSyncedCommit = (await gitCurrentCommit(binary, repoDir)) || state.lastSyncedCommit
+    } else {
+      await git(['checkout', '--orphan', eff.branch]).catch(() => {})
+    }
+    return { pushed: false, nothingToCommit: true }
+  }
+  try {
+    const stagedFiles = await readStagedTextFiles(binary, repoDir)
+    for (const text of stagedFiles) assertSafeExportText(text, exportGuardOptions)
+    await git(['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `sync ${instanceId} ${new Date().toISOString()}`])
+    // Hooks may alter the commit after the index preflight; inspect committed
+    // history as well before transferring objects to the remote.
+    await assertSafeNewGitHistory(binary, repoDir, remoteBase, exportGuardOptions)
+  } catch (error) {
+    // Do not leave rejected staged/committed content in the shadow tree: pull
+    // and the next sync must never mistake it for the remote baseline.
+    if (remoteBase) {
+      await git(['reset', '--hard', remoteBase])
+      await git(['checkout', '-B', eff.branch, remoteBase])
+      state.lastSyncedCommit = remoteBase
+    } else {
+      // Without an existing remote baseline, discard any locally created
+      // commits instead of allowing rejected history to be pushed on retry.
+      await git(['checkout', '--orphan', `dsh-clean-${Date.now()}`])
+      await git(['rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', '.'])
+      await git(['clean', '-fd'])
+    }
+    throw error
+  }
 
   // 5. Push & merge:
   const parsed = parseRepoUrl(eff.repoUrl)
   if (!parsed) {
     // GitHub/GitLab/自建 git (không qua PR): Đẩy trực tiếp vào nhánh mục tiêu (main) và tự động merge
     try {
-      await gitExec(binary, ['push', remote, `HEAD:${eff.branch}`], repoDir, authEnv)
+      await gitRemote(['push', remote, `HEAD:${eff.branch}`])
     } catch (pushErr) {
-      // Nếu remote có commit mới, fetch và merge rồi đẩy lại
-      await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv).catch(() => {})
-      await gitExec(binary, ['merge', '--no-edit', 'FETCH_HEAD'], repoDir).catch(() => {})
-      await gitExec(binary, ['push', remote, `HEAD:${eff.branch}`], repoDir, authEnv)
+      // The remote may have advanced. Re-fetch and merge, then inspect every
+      // newly reachable blob again: Git merge drivers/hooks can create bytes
+      // that were not in the original staged index.
+      await gitRemote(['fetch', remote, eff.branch])
+      const remoteTip = (await git(['rev-parse', '--verify', 'FETCH_HEAD'])).trim()
+      await git(['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'merge', '--no-edit', 'FETCH_HEAD'])
+      try { await assertSafeNewGitHistory(binary, repoDir, remoteTip, exportGuardOptions) }
+      catch (error) {
+        await git(['reset', '--hard', remoteTip])
+        await git(['checkout', '-B', eff.branch, remoteTip])
+        state.lastSyncedCommit = remoteTip
+        throw error
+      }
+      await gitRemote(['push', remote, `HEAD:${eff.branch}`])
     }
     state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
     state.lastPushedBranch = eff.branch
+    // Keep the local canonical ref aligned with the commit just pushed.
+    // Merely remembering its name leaves `main` stale after a detached push.
+    await git(['checkout', '-B', eff.branch, 'HEAD'])
     advancedToMain = true
     return { pushed: true, branch: eff.branch, settingsPreserved }
   }
 
   // Đối với GitCode/Gitee: đẩy nhánh sync tạm và tạo PR qua REST API
-  await gitExec(binary, ['push', remote, `HEAD:${branch}`], repoDir, authEnv)
+  await gitRemote(['push', remote, `HEAD:${branch}`])
 
   // 6. create PR + mergeable check
   //    未推进到 main 的每个出口（409、冲突 PR、创建/合并抛错）都要恢复基线：否则 HEAD
@@ -1038,11 +1176,11 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
       }
       // 合并即删远端 sync 分支（best effort）：不删的话每次同步遗留一个分支，
       // 真机仓库实测两天积了 970+ 个 sync/* 分支
-      await gitExec(binary, ['push', remote, '--delete', branch], repoDir, authEnv).catch(() => {})
+      await gitRemote(['push', remote, '--delete', branch]).catch(() => {})
       // advance shadow to the merged main
-      await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv).catch(() => {})
-      await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
-      await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
+      await gitRemote(['fetch', remote, eff.branch]).catch(() => {})
+      await git(['checkout', eff.branch]).catch(() => {})
+      await git(['reset', '--hard', 'FETCH_HEAD']).catch(() => {})
       state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
       advancedToMain = true
       return { pushed: true, merged: true, prNumber, settingsPreserved }
@@ -1404,23 +1542,42 @@ async function pruneLocalSnapshots(snapshotsDir, keep, cloudNames) {
 
 /** 勾选了云端：把本地快照目录写进影子仓库 backup/<实例ID>/snapshots/<名字>/
  *  并走一次 分支 → PR → 合并（非 GitCode 远端退化为推分支）。 */
-async function promoteSnapshotToCloud(binary, eff, { repoDir, instanceId, state, logger }, snapName, srcDir) {
+async function promoteSnapshotToCloud(binary, eff, { repoDir, instanceId, state, logger, exportGuardOptions = {} }, snapName, srcDir) {
   const remote = eff.repoUrl, authEnv = gitAuthEnv(eff)
-  try { await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv) } catch (e) {
+  let fetched = false
+  try { await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv); fetched = true } catch (e) {
     if (!/could ?n[o']?t find|doesn't exist|no such|unborn|empty/i.test(String(e && e.message))) throw e
   }
-  const hasRemote = await gitExec(binary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
-  if (hasRemote) await gitExec(binary, ['checkout', '--detach', 'FETCH_HEAD'], repoDir).catch(() => {})
+  const hasRemote = fetched && await gitExec(binary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
+  const cleanBase = (await gitExec(binary, ['rev-parse', '--verify', hasRemote ? 'FETCH_HEAD' : 'HEAD'], repoDir).catch(() => '')).trim() || null
+  await assertSafeExportTree(srcDir, exportGuardOptions)
+  if (hasRemote) await gitExec(binary, ['checkout', '--detach', cleanBase], repoDir)
   const dest = join(repoDir, 'backup', instanceId, 'snapshots', snapName)
   await fsP.rm(dest, { recursive: true, force: true }).catch(() => {})
   await copyTree(srcDir, dest, {})
   const branch = `sync/${instanceId}/snap-${Date.now()}`
   await gitExec(binary, ['checkout', '-b', branch], repoDir)
   await gitExec(binary, ['add', '-A'], repoDir)
-  try {
-    await gitExec(binary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `snapshot ${instanceId} ${snapName}`], repoDir)
-  } catch {
+  const staged = await gitExec(binary, ['diff', '--cached', '--name-only', '-z'], repoDir)
+  if (!staged) {
+    if (cleanBase) await gitExec(binary, ['checkout', '-B', eff.branch, cleanBase], repoDir)
     return { promoted: false, nothingToCommit: true }
+  }
+  try {
+    const stagedFiles = await readStagedTextFiles(binary, repoDir)
+    for (const text of stagedFiles) assertSafeExportText(text, exportGuardOptions)
+    await gitExec(binary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'commit', '-m', `snapshot ${instanceId} ${snapName}`], repoDir)
+    await assertSafeNewGitHistory(binary, repoDir, hasRemote ? cleanBase : null, exportGuardOptions)
+  } catch (error) {
+    if (hasRemote && cleanBase) {
+      await gitExec(binary, ['reset', '--hard', cleanBase], repoDir)
+      await gitExec(binary, ['checkout', '-B', eff.branch, cleanBase], repoDir)
+    } else {
+      await gitExec(binary, ['checkout', '--orphan', `dsh-clean-${Date.now()}`], repoDir)
+      await gitExec(binary, ['rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', '.'], repoDir)
+      await gitExec(binary, ['clean', '-fd'], repoDir)
+    }
+    throw error
   }
   await gitExec(binary, ['push', remote, `HEAD:${branch}`], repoDir, authEnv)
   const parsed = parseRepoUrl(eff.repoUrl)
@@ -1497,11 +1654,12 @@ function backupLayoutSpec(eff, roots, instanceId) {
 /** 把启用类别的 live 内容铸成 backup/<实例ID>/ 布局的 staging 目录，
  *  webdav / local 两个协议共用同一份 staging。返回 staging 内实例根
  *  （所有类别都关时是空目录——webdav 零请求成功，local 镜像出空备份）。 */
-async function stageBackupTree(eff, roots, instanceId, stagingDir) {
+async function stageBackupTree(eff, roots, instanceId, stagingDir, exportGuardOptions = {}) {
   await fsP.rm(stagingDir, { recursive: true, force: true }).catch(() => {})
   await mirrorLiveToShadow(backupLayoutSpec(eff, roots, instanceId), stagingDir)
   const stagingRoot = join(stagingDir, 'backup', instanceId)
   await fsP.mkdir(stagingRoot, { recursive: true })
+  await assertSafeExportTree(stagingRoot, exportGuardOptions)
   return stagingRoot
 }
 
@@ -1526,10 +1684,10 @@ async function uploadBackupToOne(proto, stagingRoot, { instanceId, syncDir, forc
 
 /** 铸 staging（backup/<实例ID>/ 布局）并依次上传到所有启用的纯备份协议。
  *  单协议失败不影响其他协议，错误记在对应条目里。 */
-async function runBackupUpload(eff, { instanceId, syncDir, roots }, { force = false } = {}) {
+async function runBackupUpload(eff, { instanceId, syncDir, roots, exportGuardOptions = {} }, { force = false } = {}) {
   const protos = resolveBackupProtocols(eff)
   if (!protos.length) return null
-  const stagingRoot = await stageBackupTree(eff, roots || defaultRoots(), instanceId, join(syncDir, 'backup-staging'))
+  const stagingRoot = await stageBackupTree(eff, roots || defaultRoots(), instanceId, join(syncDir, 'backup-staging'), exportGuardOptions)
   const out = {}
   for (const proto of protos) {
     try { out[proto.kind] = await uploadBackupToOne(proto, stagingRoot, { instanceId, syncDir, force }) }
@@ -1540,8 +1698,9 @@ async function runBackupUpload(eff, { instanceId, syncDir, roots }, { force = fa
 
 /** 把本地快照目录上传到一个纯备份协议（快照上云，与 git 的
  *  backup/<实例ID>/snapshots/<名字>/ 逐字同布局）。 */
-async function promoteSnapshotToProtocol(proto, srcDir, { instanceId, snapName }) {
+async function promoteSnapshotToProtocol(proto, srcDir, { instanceId, snapName, exportGuardOptions = {} }) {
   const rel = `backup/${instanceId}/snapshots/${snapName}`
+  await assertSafeExportTree(srcDir, exportGuardOptions)
   if (proto.kind === 'local') {
     await copyTree(srcDir, join(proto.dir, rel), {})
     return { ok: true }
@@ -1881,14 +2040,16 @@ function substituteParams(template, params) {
  *  agent and go straight to finalize). */
 async function prepareConflictTree(binary, eff, { repoDir, branch }) {
   const remote = eff.repoUrl, authEnv = gitAuthEnv(eff)
-  await gitExec(binary, ['fetch', remote, branch], repoDir, authEnv)
-  const tip = (await gitExec(binary, ['rev-parse', 'FETCH_HEAD'], repoDir)).trim()
-  await gitExec(binary, ['checkout', '-B', branch, tip], repoDir)
-  await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv)
+  const git = (args) => gitExec(binary, args, repoDir)
+  const gitRemote = (args) => gitExec(binary, args, repoDir, authEnv)
+  await gitRemote(['fetch', remote, branch])
+  const tip = (await git(['rev-parse', 'FETCH_HEAD'])).trim()
+  await git(['checkout', '-B', branch, tip])
+  await gitRemote(['fetch', remote, eff.branch])
   let merged = false
   // merge 可能创建自动合并提交：身份显式内联，不依赖机器的全局 git 配置
-  try { await gitExec(binary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'merge', '--no-edit', 'FETCH_HEAD'], repoDir); merged = true } catch { /* conflicts left in the tree */ }
-  const raw = await gitExec(binary, ['diff', '--name-only', '--diff-filter=U'], repoDir).catch(() => '')
+  try { await git(['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local', 'merge', '--no-edit', 'FETCH_HEAD']); merged = true } catch { /* conflicts left in the tree */ }
+  const raw = await git(['diff', '--name-only', '--diff-filter=U']).catch(() => '')
   const conflicts = String(raw || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   return { autoMerged: merged && conflicts.length === 0, conflicts }
 }
@@ -1900,22 +2061,27 @@ async function prepareConflictTree(binary, eff, { repoDir, branch }) {
  *  a reason — the caller must NOT treat the branch as merged (issue#18: the
  *  old `merged:true, prSkipped:true` here lied to the UI while remote main
  *  never moved). */
-async function finalizeConflictBranch(binary, eff, { repoDir, branch, prNumber, state, logger, pollTries = 5, pollGapMs = 3000 }) {
+async function finalizeConflictBranch(binary, eff, { repoDir, branch, prNumber, state, logger, pollTries = 5, pollGapMs = 3000, exportGuardOptions = {} }) {
   const log = (m) => { if (logger && logger.warn) logger.warn(m) }
   const remote = eff.repoUrl, authEnv = gitAuthEnv(eff)
-  const unmerged = await gitExec(binary, ['diff', '--name-only', '--diff-filter=U'], repoDir).catch(() => '')
+  const git = (args) => gitExec(binary, args, repoDir)
+  const gitRemote = (args) => gitExec(binary, args, repoDir, authEnv)
+  const unmerged = await git(['diff', '--name-only', '--diff-filter=U']).catch(() => '')
   if (String(unmerged || '').trim()) return { merged: false, reason: '仍有未解决的冲突文件：' + String(unmerged).trim().slice(0, 300) }
   // agent 工作期间（无锁阶段）若有并发自动同步重置了影子仓库，HEAD 已不在目标
   // 分支上——此时推送的是错误内容，明确失败让用户重新发起，而不是静默推错
-  const cur = (await gitExec(binary, ['rev-parse', '--abbrev-ref', 'HEAD'], repoDir).catch(() => '')).trim()
+  const cur = (await git(['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '')).trim()
   if (cur !== branch) return { merged: false, reason: `影子仓库当前在 ${cur || 'detached HEAD'}，不在分支 ${branch}（可能被并发同步重置）——请重新发起冲突处理` }
-  await gitExec(binary, ['push', remote, `HEAD:${branch}`], repoDir, authEnv)
+  const dirty = await git(['status', '--porcelain', '-z', '--untracked-files=all'])
+  if (dirty) return { merged: false, reason: '仍有未提交的更改，请先提交后再完成冲突处理' }
+  // Fetch and pin the existing remote branch. Fail closed if unavailable: a
+  // clean index does not imply committed conflict-resolution history is safe.
+  await gitRemote(['fetch', remote, branch])
+  const remoteTip = (await git(['rev-parse', '--verify', 'FETCH_HEAD'])).trim()
+  await assertSafeNewGitHistory(binary, repoDir, remoteTip, exportGuardOptions)
+  await gitRemote(['push', remote, `HEAD:${branch}`])
   const parsed = parseRepoUrl(eff.repoUrl)
-  if (!parsed) {
-    // 自建/未知主机没有 PR REST 面：不能再报 merged:true —— 分支已推上去但
-    // 远端 main 纹丝不动，谎报会让 UI 显示「已合并」（issue#18）
-    return { merged: false, prSkipped: true, branch, reason: '该远端不支持 PR 合并：冲突修复分支已推送，但需要手动合并到 ' + eff.branch }
-  }
+  if (!parsed) return { merged: false, prSkipped: true, branch, reason: '该远端不支持 PR 合并：冲突修复分支已推送，但需要手动合并到 ' + eff.branch }
   // mergeable 是异步计算的：推送前 PR 一直挂着 mergeable=false，GitCode 在 push 后
   // 才重算——所以每拍先等再查，false 不一票否决，连续到最后仍 false 才判失败
   let mergeable = false, lastState
@@ -1937,10 +2103,10 @@ async function finalizeConflictBranch(binary, eff, { repoDir, branch, prNumber, 
     return { merged: false, prNumber, branch, reason: `合并 PR 失败（HTTP ${mr.status}）：${prErrorMessage(mr)}` }
   }
   // 合并即删远端 sync 分支 + 影子基线推进到 main（与 runPush 合并路径一致）
-  await gitExec(binary, ['push', remote, '--delete', branch], repoDir, authEnv).catch(() => {})
-  await gitExec(binary, ['fetch', remote, eff.branch], repoDir, authEnv).catch(() => {})
-  await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
-  await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
+  await gitRemote(['push', remote, '--delete', branch]).catch(() => {})
+  await gitRemote(['fetch', remote, eff.branch]).catch(() => {})
+  await git(['checkout', eff.branch]).catch(() => {})
+  await git(['reset', '--hard', 'FETCH_HEAD']).catch(() => {})
   if (state) state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
   return { merged: true, prNumber }
 }
@@ -2533,7 +2699,31 @@ module.exports = {
       for (const key of clearedKeys) merged[key] = DEFAULT_SYNC_SETTINGS[key]
       return merged
     }
-
+    // Dynamically inject optional credentials to retain compatibility with old
+    // hosts. Use the injected child context, not an undeclared service access.
+    let credentialsService
+    try {
+      if (typeof ctx.inject === 'function') ctx.inject(['credentials'], child => {
+        credentialsService = child.credentials
+        return () => { credentialsService = undefined }
+      })
+    } catch { /* old hosts can resolve environment references */ }
+    // Resolve once per operation, not while merging or persisting settings.
+    const effectiveSettings = async (settings = syncSettings()) => {
+      const token = await resolveToken(settings, credentialsService)
+      return { ...settings, token }
+    }
+    // Known credentials are checked against the exact staging/export tree. More
+    // importantly, stage files get pattern/key checks even for unknown secrets.
+    const exportGuardOptions = async (settings) => {
+      // Callers pass the effective settings already resolved for this operation.
+      // Resolving again can race a rotation and omit the token Git actually uses.
+      const current = settings || await effectiveSettings()
+      const knownSecrets = []
+      if (typeof current.token === 'string' && current.token) knownSecrets.push(current.token)
+      if (typeof current.webdavPassword === 'string' && current.webdavPassword) knownSecrets.push(current.webdavPassword)
+      return { knownSecrets }
+    }
     // 一次性迁移：dsh 0.1.7 把全局 settings.yaml 改名 settings.yaml.imported，
     // dsh-sync 节（旧版平铺形态）因插件当时尚未导出 Config 而没能迁进 profile，
     // 私仓 repoUrl/token 与各开关就此丢失。仅在“本 profile 从未写回过”且当前值
@@ -2549,6 +2739,8 @@ module.exports = {
         if (!pristine) { migrationSettled = true; return }
         const section = parseLegacySettingsYaml(readLegacyYaml())
         if (!section) { migrationSettled = true; return }
+        // Never import legacy plaintext into a secure configuration.
+        if (cur.securityMode === true || section.securityMode === true) delete section.token
         const values = {}
         for (const k of Object.keys(DEFAULT_SYNC_SETTINGS)) {
           const v = section[k]
@@ -2634,7 +2826,7 @@ module.exports = {
       if (syncRun !== null) return syncRun
       syncRun = (async () => {
         await stateLoaded
-        const eff = syncSettings()
+        const eff = await effectiveSettings()
         const gitOn = gitProtocolOn(eff)
         const backupProtos = resolveBackupProtocols(eff)
         if (!gitOn && backupProtos.length === 0) throw new Error('未启用任何同步/备份协议：请至少配置 Git 仓库、WebDAV 或本地文件夹之一（到 ⚙ 同步设置 对应页签填写）')
@@ -2647,7 +2839,8 @@ module.exports = {
           if (gitOn) {
             // 影子仓库先行（首次运行在这里 clone）：reconcile 需要它来 fetch/回填
             await ensureShadowRepo(eff.gitBinary, eff, repoDir).catch(e => ctx.logger.warn(`dsh-sync: shadow init: ${e && e.message}`))
-            const ctx2 = { repoDir, instanceId: state.instanceId, state, logger: ctx.logger }
+            const guardOptions = await exportGuardOptions(eff)
+            const ctx2 = { repoDir, instanceId: state.instanceId, state, logger: ctx.logger, exportGuardOptions: guardOptions }
             // reconcile first: pull remote-only/untouched changes into live so
             // the full-snapshot push below never deletes another replica's adds
             result.reconcile = await reconcileRemote(eff.gitBinary, eff, ctx2).catch(e => { result.reconcileError = String(e && e.message); return null })
@@ -2666,14 +2859,16 @@ module.exports = {
             // 双方都改过的文件不随快照推送（preserve）：远端版本留在 main，本机版本留在
             // live，等 AI 智能对齐做语义合并——不再静默覆盖
             result.push = await runPush(eff.gitBinary, eff, { ...ctx2, preserve: both.map(f => f.shadowPath) }).catch(e => { result.pushError = String(e && e.message); return null })
-            result.pull = await runPull(eff.gitBinary, eff, ctx2).catch(e => { result.pullError = String(e && e.message); return null })
+            // A failed push may leave a conflicted or otherwise untrusted shadow
+            // tree; do not use it to update live files in the same run.
+            if (!result.pushError) result.pull = await runPull(eff.gitBinary, eff, ctx2).catch(e => { result.pullError = String(e && e.message); return null })
             // conflictMode=ai：检测到双方改动 → 自动触发 AI 智能对齐（后台 job，
             // 会话内可追问；agent 只合并 live 文件，推送由 job onFinish 的 host 侧
             // 补充同步完成——prompt 不含任何凭据）
             result.alignSkipped = autoAlign && eff.conflictMode === 'ai' && both.length > AUTO_ALIGN_MAX_FILES
               ? { reason: `bothModified ${both.length} 个，超过自动对齐规模上限 ${AUTO_ALIGN_MAX_FILES}（多为双机首次收敛 churn，非人工冲突）；保留双方版本，可到设置页手动处理` }
               : undefined
-            if (autoAlign && eff.conflictMode === 'ai' && both.length > 0 && both.length <= AUTO_ALIGN_MAX_FILES && !alignState.active) {
+            if (!result.pushError && autoAlign && eff.conflictMode === 'ai' && both.length > 0 && both.length <= AUTO_ALIGN_MAX_FILES && !alignState.active) {
               const sig = both.map(f => f.shadowPath).sort().join('|')
               if (sig !== alignState.lastSig || Date.now() - alignState.lastAt > ALIGN_COOLDOWN_MS) {
                 alignState.lastSig = sig
@@ -2700,7 +2895,8 @@ module.exports = {
           }
           // 纯备份协议（webdav/local）：把启用类别按 git backup 同款布局镜像上去
           if (backupProtos.length > 0) {
-            result.backup = await runBackupUpload(eff, { instanceId: state.instanceId, syncDir, roots: defaultRoots() }, { force: forceBackup })
+            const guardOptions = await exportGuardOptions(eff)
+            result.backup = await runBackupUpload(eff, { instanceId: state.instanceId, syncDir, roots: defaultRoots(), exportGuardOptions: guardOptions }, { force: forceBackup })
               .catch(e => { ctx.logger.warn(`dsh-sync: backup upload: ${e && e.message}`); return { error: String(e && e.message) } })
           }
           try { await pruneLocalSnapshots(join(syncDir, 'snapshots'), eff.snapshotLocalKeep || 30, state.cloudSnapshots) } catch {}
@@ -2856,7 +3052,7 @@ module.exports = {
           // GET /dsh-sync/api/status
           if (req.method === 'GET' && apiPath.endsWith('/dsh-sync/api/status')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             const { token, webdavPassword: _wdvPw, ...safe } = eff
             const repoExists = await fsP.access(join(repoDir, '.git')).then(() => true).catch(() => false)
             sendJson(res, 200, {
@@ -2876,6 +3072,9 @@ module.exports = {
               },
               snapshot: { skills: eff.snapshotSkills === true, auto: eff.snapshotAuto !== false, localKeep: eff.snapshotLocalKeep || 30 },
               hasToken: typeof token === 'string' && token !== '',
+              tokenRef: eff.tokenRef || (eff.securityMode ? 'DSH_SYNC_GIT_TOKEN' : ''),
+              securityMode: eff.securityMode === true,
+              hasLegacyToken: !!(syncSettings().token || fileSettings.token || (readDescriptor()?.value?.sync || liveSettings?.sync || {}).token || baseSettings().token),
               syncing: syncRun !== null,
               // 多协议状态：git 完整同步；webdav/local 纯备份目标
               gitEnabled: gitProtocolOn(eff),
@@ -2936,6 +3135,19 @@ module.exports = {
             return
           }
 
+          // Credential value goes only to the DSH provider, never into settings.
+          // A reference is mandatory and no token value is returned or logged.
+          if (req.method === 'DELETE' && apiPath.endsWith('/dsh-sync/api/token-credential')) {
+            const ref = syncSettings().tokenRef || 'DSH_SYNC_GIT_TOKEN'
+            const credentials = credentialsService
+            if (ref !== 'DSH_SYNC_GIT_TOKEN' || !credentials || typeof credentials.unset !== 'function') {
+              sendJson(res, 503, { error: 'DSH credential storage is unavailable' }); return
+            }
+            try { await credentials.unset(ref) }
+            catch { sendJson(res, 500, { error: 'Could not remove credential' }); return }
+            // Environment fallback can remain configured after unsetting the store.
+            sendJson(res, 200, { ok: true }); return
+          }
           // PUT /dsh-sync/api/settings
           if (req.method === 'PUT' && apiPath.endsWith('/dsh-sync/api/settings')) {
             const body = await readJsonBody(req)
@@ -2943,6 +3155,9 @@ module.exports = {
             const patch = {}
             const cleared = []
             const ignored = []
+            const current = syncSettings()
+            const tokenError = validateTokenPatch(body, current)
+            if (tokenError) { sendJson(res, 400, { error: tokenError, code: 'INVALID_TOKEN_SETTINGS' }); return }
             // 收集规则（0.4.4 起区分「写入 / 清除 / 跳过」并回传客户端）：
             //  非空串=写入；null=显式清除；''=保持原值（旧客户端整表单提交时空串
             //  不应误清已存值，但记入 ignored，便于 UI 说明"该字段为空"）。
@@ -2972,9 +3187,13 @@ module.exports = {
               if (typeof body[key] === 'string') patch[key] = body[key]
               else if (body[key] !== undefined) ignored.push(key)
             }
-            // token: 非空=写入；null/''=清除。永不回显。
+            // `token` is legacy-only. The managedToken candidate is validated
+            // below and never enters either settings persistence layer.
             if (typeof body.token === 'string' && body.token !== '') patch.token = body.token
             if (body.token === null || body.token === '') cleared.push('token')
+            if (typeof body.securityMode === 'boolean') patch.securityMode = body.securityMode
+            if (typeof body.tokenRef === 'string' && body.tokenRef !== '') patch.tokenRef = body.tokenRef
+            else if (body.tokenRef === null || body.tokenRef === '') cleared.push('tokenRef')
             // webdavPassword 同 token 语义：非空才覆盖、null 显式清除（整表单保存
             // 时空串不误清已存密码）
             if (typeof body.webdavPassword === 'string' && body.webdavPassword !== '') patch.webdavPassword = body.webdavPassword
@@ -2982,18 +3201,35 @@ module.exports = {
             // 私仓硬校验：首次填/换仓库地址（或换 token）时拒绝公共仓库。GitCode
             // 之外的主机按 provider 判定；自建/未知主机判不了 ⇒ 先要用户确认风险
             // （400 UNVERIFIED_REPO），客户端确认后带 allowUnverifiedRepo 重发。
-            const checkUrl = patch.repoUrl || (cleared.includes('repoUrl') ? '' : syncSettings().repoUrl)
-            const checkToken = patch.token || (cleared.includes('token') ? '' : syncSettings().token)
-            if (checkUrl && checkToken && (patch.repoUrl || patch.token)) {
-              const check = await checkRepoAccess(checkToken, checkUrl, { allowUnverified: body.allowUnverifiedRepo === true })
+            const candidate = { ...current, ...patch }
+            for (const key of cleared) candidate[key] = DEFAULT_SYNC_SETTINGS[key]
+            const hasManagedToken = Object.hasOwn(body, 'managedToken')
+            if (hasManagedToken && (typeof body.managedToken !== 'string' || !body.managedToken || candidate.securityMode !== true || (candidate.tokenRef || 'DSH_SYNC_GIT_TOKEN') !== 'DSH_SYNC_GIT_TOKEN')) {
+              sendJson(res, 400, { error: 'A nonempty managed token requires security mode and the DSH_SYNC_GIT_TOKEN reference', code: 'INVALID_TOKEN_SETTINGS' }); return
+            }
+            if (hasManagedToken && (!credentialsService || typeof credentialsService.set !== 'function')) {
+              sendJson(res, 503, { error: 'DSH credential storage is unavailable; configure the environment variable instead' }); return
+            }
+            const checkUrl = candidate.repoUrl
+            const checkToken = hasManagedToken ? body.managedToken : (await effectiveSettings(candidate)).token
+            if (checkUrl && checkToken && (patch.repoUrl || patch.token || patch.tokenRef || patch.securityMode || hasManagedToken)) {
+              let check
+              try { check = await checkRepoAccess(checkToken, checkUrl, { allowUnverified: body.allowUnverifiedRepo === true }) }
+              catch { sendJson(res, 400, { error: '无法验证仓库，请检查地址与凭证', code: 'REPO_CHECK_FAILED' }); return }
               if (!check.ok) {
                 sendJson(res, 400, {
-                  error: check.error, isPublic: !!check.isPublic, code: check.code,
+                  error: check.needConfirm ? '无法确认仓库是否为私有；公开仓库可能泄露同步数据中的密钥，请确认风险后继续' : check.isPublic ? '检测到公共仓库，请使用私有仓库' : '无法验证仓库，请检查地址与凭证', isPublic: !!check.isPublic, code: check.code,
                   needConfirm: !!check.needConfirm, unverified: !!check.unverified,
                   provider: check.provider && check.provider.kind, host: (check.provider && check.provider.host) || '',
                 })
                 return
               }
+            }
+            // Store only after privacy validation or explicit user confirmation.
+            // A failed/rejected validation must not rotate the active credential.
+            if (hasManagedToken) {
+              try { await credentialsService.set('DSH_SYNC_GIT_TOKEN', body.managedToken) }
+              catch { sendJson(res, 500, { error: 'Could not store credential' }); return }
             }
             // 清除语义统一走 cleared：内存 overrides 与自持文件都要删，宿主文档用
             // mutate(unset)，否则重启后 doc 层会把已清除的值带回来。
@@ -3012,7 +3248,8 @@ module.exports = {
               try {
                 if (Object.keys(patch).length > 0) await ctx.settings.update(SYNC_SETTINGS_NS, { sync: patch })
                 for (const key of cleared) {
-                  if (typeof ctx.settings.mutate === 'function') await ctx.settings.mutate(SYNC_SETTINGS_NS, [{ op: 'unset', path: ['sync', key] }])
+                  if (typeof ctx.settings.mutate !== 'function') throw new Error('settings service cannot remove cleared values')
+                  await ctx.settings.mutate(SYNC_SETTINGS_NS, [{ op: 'unset', path: ['sync', key] }])
                 }
                 hostOk = true
               } catch (e) {
@@ -3025,7 +3262,7 @@ module.exports = {
             }
             lastPersist = { ...lastPersist, hostOk, hostError, at: new Date().toISOString() }
             if (!fileOk) ctx.logger.warn('dsh-sync: 设置未能落盘（settings.json 写入失败）')
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             const { token, webdavPassword: _wdvPw, ...safe } = eff
             sendJson(res, 200, {
               settings: safe,
@@ -3046,7 +3283,7 @@ module.exports = {
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/protocol/test')) {
             const body = await readJsonBody(req)
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             const kind = body.protocol
             if (kind === 'webdav') {
               const url = typeof body.url === 'string' && body.url ? body.url : eff.webdavUrl
@@ -3076,11 +3313,17 @@ module.exports = {
             }
             if (kind === 'git') {
               const url = typeof body.repoUrl === 'string' && body.repoUrl ? body.repoUrl : eff.repoUrl
-              const token = typeof body.token === 'string' && body.token ? body.token : eff.token
+              // Secure-mode tests use the already-stored DSH credential. Do not
+              // accept a plaintext override from an API caller in secure mode.
+              const token = eff.securityMode === true
+                ? eff.token
+                : (typeof body.token === 'string' && body.token ? body.token : eff.token)
               if (!url || !token) { sendJson(res, 200, { ok: false, error: '缺少仓库地址或访问令牌' }); return }
-              const check = await checkRepoAccess(token, url, { allowUnverified: body.allowUnverifiedRepo === true })
+              let check
+              try { check = await checkRepoAccess(token, url, { allowUnverified: body.allowUnverifiedRepo === true }) }
+              catch { sendJson(res, 200, { ok: false, error: '无法验证仓库，请检查地址与凭证' }); return }
               sendJson(res, 200, {
-                ok: !!check.ok, error: check.error, code: check.code, needConfirm: !!check.needConfirm,
+                ok: !!check.ok, error: check.ok ? undefined : check.needConfirm ? '无法确认仓库是否为私有，公开仓库可能泄露密钥' : check.isPublic ? '检测到公共仓库，请使用私有仓库' : '无法验证仓库，请检查地址与凭证', code: check.code, needConfirm: !!check.needConfirm,
                 unverified: !!check.unverified, provider: check.provider && check.provider.kind, host: (check.provider && check.provider.host) || '',
               })
               return
@@ -3096,7 +3339,7 @@ module.exports = {
           // finalize（push + 查 PR + 合并）。token 不进 prompt。
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/conflict/run')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (eff.conflictMode !== 'ai') { sendJson(res, 403, { error: 'conflictMode 为 manual，AI 冲突处理已关闭（设置页改为「ai」后可用）' }); return }
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const conflictProvider = detectRepoProvider(eff.repoUrl)
@@ -3125,7 +3368,7 @@ module.exports = {
                   job.status = 'error'; job.code = 1; job.output += '\n[finalize 失败] 同步锁被占，稍后可重试\n'; return
                 }
                 try {
-                  const r = await finalizeConflictBranch(eff2.gitBinary, eff2, { repoDir, branch: branch2, prNumber: prNumber2, state, logger: ctx.logger })
+                  const r = await finalizeConflictBranch(eff2.gitBinary, eff2, { repoDir, branch: branch2, prNumber: prNumber2, state, logger: ctx.logger, exportGuardOptions: await exportGuardOptions(eff2) })
                   // 不支持 PR 的远端如今 merged:false + reason（不再谎报 merged:true），
                   // 走下方失败分支提示手动合并；这里只剩真正的合并成功
                   if (r.merged) job.output += `\nPR #${prNumber2} 已合并，分支已清理\n`
@@ -3174,7 +3417,7 @@ module.exports = {
           // agent 语义合并
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/align/run')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (eff.conflictMode !== 'ai') { sendJson(res, 403, { error: 'conflictMode 为 manual，AI 智能对齐已关闭（设置页改为「ai」后可用）' }); return }
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             let syncResult = null
@@ -3213,7 +3456,7 @@ module.exports = {
           // 「已合并 PR 的 head 分支名」集合来判定
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/prune-branches')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const pruneProvider = detectRepoProvider(eff.repoUrl)
             if (!providerSupportsPr(pruneProvider.kind)) {
@@ -3257,13 +3500,14 @@ module.exports = {
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/snapshot/run')) {
             const body = await readJsonBody(req)
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             let name = sanitizeSnapshotName(body.name)
             if (!name) name = `manual-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`
             const dup = await fsP.access(join(syncDir, 'snapshots', name)).then(() => true).catch(() => false)
             if (dup) name = `${name}-${Date.now()}`
             const dir = await createLocalSnapshot(eff, name)
+            const guardOptions = await exportGuardOptions(eff)
             let promoted = false, promoteResult = null
             const protoResults = {}
             if (body.cloud === true) {
@@ -3276,7 +3520,7 @@ module.exports = {
                 // git：沿用 分支→PR→合并 的云上存档路径 backup/<id>/snapshots/<名字>/
                 if (gitOn) {
                   try {
-                    promoteResult = await promoteSnapshotToCloud(eff.gitBinary, eff, { repoDir, instanceId: state.instanceId, state, logger: ctx.logger }, name, dir)
+                    promoteResult = await promoteSnapshotToCloud(eff.gitBinary, eff, { repoDir, instanceId: state.instanceId, state, logger: ctx.logger, exportGuardOptions: guardOptions }, name, dir)
                     protoResults.git = { ok: promoteResult.promoted === true, merged: promoteResult.merged === true }
                     promoted = promoted || promoteResult.promoted === true
                   } catch (e) { protoResults.git = { ok: false, error: String(e && e.message || e) } }
@@ -3284,7 +3528,7 @@ module.exports = {
                 // webdav / local：同布局 backup/<id>/snapshots/<名字>/，纯 PUT/复制
                 for (const proto of protos) {
                   try {
-                    protoResults[proto.kind] = await promoteSnapshotToProtocol(proto, dir, { instanceId: state.instanceId, snapName: name })
+                    protoResults[proto.kind] = await promoteSnapshotToProtocol(proto, dir, { instanceId: state.instanceId, snapName: name, exportGuardOptions: guardOptions })
                     promoted = true
                   } catch (e) { protoResults[proto.kind] = { ok: false, error: String(e && e.message || e) } }
                 }
@@ -3318,7 +3562,7 @@ module.exports = {
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/snapshot/restore')) {
             const body = await readJsonBody(req)
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const name = sanitizeSnapshotName(body.name)
             if (!name) { sendJson(res, 400, { error: '缺少快照名' }); return }
@@ -3357,6 +3601,9 @@ module.exports = {
                 if (!(state.cloudSnapshots || []).includes(name)) { state.cloudSnapshots.push(name); await saveState() }
               } finally { release() }
             }
+            // Restore is a local recovery operation, not a new export. Old
+            // snapshots may contain credentials or binaries; do not prevent
+            // recovery, but the next outbound sync still runs the export guard.
             // 恢复前给当前状态拍安全快照
             const safetyName = `pre-restore-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`
             await createLocalSnapshot(eff, safetyName)
@@ -3386,7 +3633,7 @@ module.exports = {
           // GET /dsh-sync/api/remote/browse → 实例列表 + 根目录树
           if (req.method === 'GET' && apiPath.endsWith('/dsh-sync/api/remote/browse')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             if (!(await gitAvailable(eff.gitBinary))) { sendJson(res, 400, { error: 'PATH 上找不到 git' }); return }
             try {
@@ -3399,7 +3646,7 @@ module.exports = {
           // GET /dsh-sync/api/remote/tree?path= → 子目录内容（只读浏览）
           if (req.method === 'GET' && apiPath.endsWith('/dsh-sync/api/remote/tree')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             try {
               const result = await browseRemoteTree(eff.gitBinary, eff, { repoDir }, query.get('path') || '')
@@ -3414,7 +3661,7 @@ module.exports = {
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/remote/pull')) {
             const body = await readJsonBody(req)
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const hasShadow = await fsP.access(join(repoDir, '.git')).then(() => true).catch(() => false)
             if (!hasShadow) { sendJson(res, 400, { error: '影子仓库未初始化，先同步一次' }); return }
@@ -3442,7 +3689,7 @@ module.exports = {
           if (req.method === 'POST' && apiPath.endsWith('/dsh-sync/api/remote/align')) {
             const body = await readJsonBody(req)
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (eff.conflictMode !== 'ai') { sendJson(res, 403, { error: 'conflictMode 为 manual，AI 远端对齐已关闭（设置页改为「ai」后可用）' }); return }
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const hasShadow = await fsP.access(join(repoDir, '.git')).then(() => true).catch(() => false)
@@ -3472,7 +3719,7 @@ module.exports = {
           // GET /dsh-sync/api/remote/preview?path= → 文件内容预览（文本，上限 64KB）
           if (req.method === 'GET' && apiPath.endsWith('/dsh-sync/api/remote/preview')) {
             await stateLoaded
-            const eff = syncSettings()
+            const eff = await effectiveSettings()
             if (!eff.repoUrl || !eff.token) { sendJson(res, 400, { error: '未配置仓库或令牌' }); return }
             const path = query.get('path') || ''
             if (!path) { sendJson(res, 400, { error: '缺少 path 参数' }); return }

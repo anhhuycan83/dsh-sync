@@ -72,7 +72,7 @@ const ZH = {
   syncFailed: '同步失败',
   save: '保存',
   saved: '设置已保存',
-  savedLocalOnly: '设置已保存到本地（宿主设置写回失败，重启后仍生效）',
+  savedLocalOnly: '宿主设置写回失败；旧明文令牌可能仍在宿主配置中，请检查并手动清理',
   savedNothing: '没有可保存的修改（空字段已跳过）',
   statusError: '状态读取失败',
   retry: '重试',
@@ -87,7 +87,7 @@ const ZH = {
   providerOtherRisk: '自建或未知主机无法自动校验仓库是否私有，保存前请自行确认。',
   providerUnverified: '未校验托管方（{host}）',
   riskTitle: '无法校验仓库是否为私有',
-  riskGate: '「私仓校验」是防泄露的唯一闸门，而它只对已支持的托管方（GitCode/GitHub/GitLab/Gitee）有效。',
+  riskGate: '仅受支持的托管方可以自动校验私有性。导出检查不能保证发现所有密钥。',
   riskBody: '{host} 属于自建/未知主机，无法判定该仓库是私有还是公开。',
   riskLeak: '如果是公开仓库，上传后有密钥泄露危险：同步的 settings 组会整文件上传本机 ~/.dsh/settings.yaml（可能含其它插件的明文密钥）。请确认该仓库是私有仓库，并接受此风险后再继续。',
   riskConfirm: '确认是私有仓库，继续保存',
@@ -104,6 +104,9 @@ const ZH = {
   tokenLabel: '访问令牌',
   tokenConfigured: '已配置',
   tokenHint: '需有目标私有仓库的读写权限',
+  securityModeLabel: '安全模式（令牌保存在 DSH 凭据中）',
+  tokenRefLabel: '凭据引用 / 环境变量名',
+  legacyTokenWarning: '保存安全模式会尝试清除当前配置中的旧明文令牌；请单独清理备份并撤销旧令牌。',
   clearToken: '清除',
   autoSyncLabel: '定时自动同步',
   syncOnStartupLabel: '启动时同步',
@@ -222,7 +225,7 @@ const EN = {
   syncFailed: 'Sync failed',
   save: 'Save',
   saved: 'Settings saved',
-  savedLocalOnly: 'Saved locally (host write-back failed; still applies after restart)',
+  savedLocalOnly: 'Host write-back failed; old plaintext tokens may remain in host settings and need manual removal',
   savedNothing: 'Nothing to save (empty fields were skipped)',
   statusError: 'Status request failed',
   retry: 'Retry',
@@ -237,7 +240,7 @@ const EN = {
   providerOtherRisk: 'A self-hosted or unknown host cannot be checked for privacy automatically — verify it yourself before saving.',
   providerUnverified: 'Provider not verified ({host})',
   riskTitle: 'Cannot verify the repository is private',
-  riskGate: 'The private-repo check is the only gate against leaking credentials, and it only works for the supported hosts (GitCode/GitHub/GitLab/Gitee).',
+  riskGate: 'Only supported hosts can be checked automatically for privacy. The export check cannot detect every secret.',
   riskBody: '{host} is self-hosted or unknown, so we cannot tell whether that repository is private or public.',
   riskLeak: 'If it is public, uploading leaks secrets: the settings group mirrors this machine\'s ~/.dsh/settings.yaml wholesale (other plugins may keep plaintext keys there). Confirm the repo is private and accept this risk before continuing.',
   riskConfirm: 'It is private — save anyway',
@@ -254,6 +257,9 @@ const EN = {
   tokenLabel: 'Access token',
   tokenConfigured: 'configured',
   tokenHint: 'Needs read/write on the target private repo',
+  securityModeLabel: 'Security mode (store token in DSH credentials)',
+  tokenRefLabel: 'Credential reference / environment variable',
+  legacyTokenWarning: 'Saving security mode attempts to remove the legacy plaintext token from current settings; clean backups separately and revoke the old token.',
   clearToken: 'Clear',
   autoSyncLabel: 'Auto sync on schedule',
   syncOnStartupLabel: 'Sync on startup',
@@ -769,6 +775,18 @@ function BrowseRemoteDialog({ t, onClose, onToast }) {
     }))
 }
 
+// Build one request so the server can validate the proposed managed credential
+// before replacing the active one. A secure save explicitly clears any legacy
+// plaintext from both persistence layers; an empty input otherwise means keep.
+function credentialSettingsPatch(securityMode, tokenRef, token) {
+  const patch = { securityMode, tokenRef: tokenRef || (securityMode ? 'DSH_SYNC_GIT_TOKEN' : null) }
+  if (securityMode) {
+    patch.token = null
+    if (token !== '') patch.managedToken = token
+  } else if (token !== '') patch.token = token
+  return patch
+}
+
 // ── Settings section: the single entrance (host settings page section) ──
 
 // Provider 按钮组：默认 GitCode（点选只改地址前缀，保留已填的 owner/repo 路径）。
@@ -798,6 +816,8 @@ function SettingsSection({ t }) {
   const [repoUrl, setRepoUrl] = useState('')
   const [branch, setBranch] = useState('')
   const [token, setToken] = useState('')
+  const [securityMode, setSecurityMode] = useState(false)
+  const [tokenRef, setTokenRef] = useState('')
   const [intervalMinutes, setIntervalMinutes] = useState(30)
   const [autoSync, setAutoSync] = useState(true)
   const [syncOnStartup, setSyncOnStartup] = useState(false)
@@ -839,6 +859,8 @@ function SettingsSection({ t }) {
     if (!loadedRef.current || !dirtyRef.current) {
       loadedRef.current = true
       setRepoUrl(d.repoUrl || '')
+      setSecurityMode(d.securityMode === true)
+      setTokenRef(d.tokenRef || '')
       if (d.provider && d.provider.kind && d.provider.kind !== 'none') setProviderChoice(d.provider.kind === 'generic' ? 'other' : d.provider.kind)
       setBranch(d.branch || '')
       setIntervalMinutes(d.intervalMinutes || 30)
@@ -884,6 +906,8 @@ function SettingsSection({ t }) {
       const r = await fetch(API + '/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       const d = await r.json().catch(() => ({}))
       if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status)
+      const failure = d.pushError || d.pullError || d.reconcileError || d.backup?.error || Object.values(d.backup || {}).find(x => x && x.ok === false)?.error
+      if (failure) throw new Error(failure)
       onToast(t('syncDone'), 2600)
     } catch (e) { onToast(t('syncFailed') + ': ' + e.message, 4000) }
     finally { setBusy(false); refresh() }
@@ -942,6 +966,7 @@ function SettingsSection({ t }) {
   const doSave = async () => {
     const patch = {
       repoUrl, branch, intervalMinutes, autoSync, syncOnStartup, conflictMode,
+      ...credentialSettingsPatch(securityMode, tokenRef, token),
       syncSkills: g.skills, syncSessions: g.sessions, syncSettings: g.settings, syncPlugins: g.plugins,
       skillsStrategy: gs.skills, sessionsStrategy: gs.sessions, settingsStrategy: gs.settings, pluginsStrategy: gs.plugins,
       snapshotAuto: snapCfg.auto, snapshotSkills: snapCfg.skills, snapshotLocalKeep: snapCfg.localKeep,
@@ -949,7 +974,6 @@ function SettingsSection({ t }) {
       webdavEnabled: wdvOn, webdavUrl: wdv.url, webdavUsername: wdv.username, webdavDir: wdv.dir,
       localEnabled: locOn, localDir: locDir,
     }
-    if (token !== '') patch.token = token
     if (wdv.password !== '') patch.webdavPassword = wdv.password
     try {
       await savePatch(patch)
@@ -1025,8 +1049,15 @@ function SettingsSection({ t }) {
     finally { setSnapBusy(false) }
   }
   const doClearToken = async () => {
-    try { await putSettings({ token: null }); onToast(t('saved'), 2200); refresh() }
-    catch (e) { onToast(e.message || t('operationFailed'), 4000) }
+    try {
+      // Act on the persisted mode, not an unsaved toggle in the form.
+      if (status && status.securityMode) {
+        const r = await fetch(API + '/token-credential', { method: 'DELETE' })
+        const d = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status)
+      } else await putSettings({ token: null })
+      onToast(t('saved'), 2200); refresh()
+    } catch (e) { onToast(e.message || t('operationFailed'), 4000) }
   }
 
   let body
@@ -1167,6 +1198,9 @@ function SettingsSection({ t }) {
           h('input', { className: 'sk-input', value: repoUrl, onChange: e => setRepoUrl(e.target.value), placeholder: repoUrlPlaceholderFor(providerChoice), style: { flex: 1 } }),
           status.repoUrl && h(ButtonLite, { onClick: doClearRepoUrl }, t('clearRepoUrl'))),
         h('input', { className: 'sk-input', value: branch, onChange: e => setBranch(e.target.value), placeholder: t('branchLabel'), style: { width: '100%' } }),
+        h('label', { className: 'sk-toggle' }, h('input', { type: 'checkbox', checked: securityMode, onChange: e => setSecurityMode(e.target.checked) }), t('securityModeLabel')),
+        securityMode && h('input', { className: 'sk-input', value: tokenRef, onChange: e => setTokenRef(e.target.value), placeholder: 'DSH_SYNC_GIT_TOKEN', 'aria-label': t('tokenRefLabel') }),
+        securityMode && status.hasLegacyToken && h('div', { className: 'sk-tag danger' }, t('legacyTokenWarning')),
         h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
           h('input', { className: 'sk-input', type: 'password', value: token, onChange: e => setToken(e.target.value),
             placeholder: status.hasToken ? `${t('tokenLabel')} · ${t('tokenConfigured')}` : t('tokenLabel'), style: { flex: 1 } }),
@@ -1301,7 +1335,7 @@ const CLIENT_NAME = '@weibaohui/dsh-sync'
 module.exports = {
   name: CLIENT_NAME,
   inject: ['slots', 'locale'],
-  __internals: { NS, ZH, EN, substituteParams, formatTime },
+  __internals: { NS, ZH, EN, substituteParams, formatTime, credentialSettingsPatch },
   __boot(container, opts = {}) {
     ensureStyles()
     let t = opts.t || ((key, vars) => {

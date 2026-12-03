@@ -362,7 +362,7 @@ test('stageBackupTree mirrors enabled groups into the git backup layout', async 
   }
   // 策略故意用 union：纯备份协议一律强制 backup 布局
   const eff = { syncSkills: true, syncSessions: false, syncSettings: true, syncPlugins: false, skillsStrategy: 'union', settingsStrategy: 'union' }
-  const root = await I.stageBackupTree(eff, roots, 'inst-7', join(tmp, 'staging'))
+  const root = await I.stageBackupTree(eff, roots, 'inst-7', join(tmp, 'staging'), { knownSecrets: [] })
   assert.equal(root, join(tmp, 'staging', 'backup', 'inst-7'))
   assert.equal(fs.readFileSync(join(root, 'skills', 'dsh', 'foo', 'SKILL.md'), 'utf8'), '# foo')
   assert.equal(fs.readFileSync(join(root, 'skills', 'agents-home', 'bar', 'SKILL.md'), 'utf8'), '# bar')
@@ -423,13 +423,13 @@ test('runBackupUpload: single protocol failure does not affect the other', async
     // webdav 指向已关闭端口 → 失败；local 指向 tmp → 成功
     const deadUrl = await mkDeadUrl()
     const effWd = { ...eff, webdavEnabled: true, webdavUrl: deadUrl, localEnabled: true, localDir: join(tmp, 'lt') }
-    const out = await I.runBackupUpload(effWd, { instanceId: 'inst-3', syncDir: join(tmp, 'sd'), roots })
+    const out = await I.runBackupUpload(effWd, { instanceId: 'inst-3', syncDir: join(tmp, 'sd'), roots, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(out.local.ok, true)
     assert.equal(out.webdav.ok, false)
     assert.ok(out.webdav.error, 'webdav error recorded')
     // 全部成功路径
     const effOk = { ...eff, webdavEnabled: true, webdavUrl: srv.url, localEnabled: true, localDir: join(tmp, 'lt2') }
-    const out2 = await I.runBackupUpload(effOk, { instanceId: 'inst-3', syncDir: join(tmp, 'sd2'), roots })
+    const out2 = await I.runBackupUpload(effOk, { instanceId: 'inst-3', syncDir: join(tmp, 'sd2'), roots, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(out2.webdav.ok, true)
     assert.equal(out2.local.ok, true)
     assert.ok(fs.existsSync(join(tmp, 'lt2', 'backup', 'inst-3', 'settings', 'settings.yaml')))
@@ -447,10 +447,10 @@ test('snapshot promote + fetch roundtrip via webdav and local', async () => {
     await write(join(snap, 'skills', 'dsh', 'x', 'SKILL.md'), '# x')
     const wproto = { kind: 'webdav', url: srv.url, username: '', password: '', basePath: 'sync' }
     const lproto = { kind: 'local', dir: join(tmp, 'lt') }
-    const pw = await I.promoteSnapshotToProtocol(wproto, snap, { instanceId: 'inst-5', snapName: 'snap-a' })
+    const pw = await I.promoteSnapshotToProtocol(wproto, snap, { instanceId: 'inst-5', snapName: 'snap-a', exportGuardOptions: { knownSecrets: [] } })
     assert.equal(pw.ok, true)
     assert.equal(pw.uploaded, 2)
-    await I.promoteSnapshotToProtocol(lproto, snap, { instanceId: 'inst-5', snapName: 'snap-a' })
+    await I.promoteSnapshotToProtocol(lproto, snap, { instanceId: 'inst-5', snapName: 'snap-a', exportGuardOptions: { knownSecrets: [] } })
     assert.ok(fs.existsSync(join(tmp, 'lt', 'backup', 'inst-5', 'snapshots', 'snap-a', 'settings', 'settings.yaml')))
     // 从 webdav 下载
     const dest1 = join(tmp, 'd1')
@@ -463,6 +463,21 @@ test('snapshot promote + fetch roundtrip via webdav and local', async () => {
     // 没有的快照 → 抛错（供调用方继续回退）
     await assert.rejects(I.fetchSnapshotFromProtocol(wproto, { instanceId: 'inst-5', snapName: 'nope' }, join(tmp, 'd3')), /not found/)
   } finally { await srv.close() }
+})
+
+test('legacy local backup can be restored even when it contains credentials or binary data', async () => {
+  const tmp = await mkdtemp()
+  try {
+    const proto = { kind: 'local', dir: join(tmp, 'backup-dir') }
+    const legacy = join(proto.dir, 'backup', 'inst', 'snapshots', 'old')
+    await write(join(legacy, 'settings', 'settings.yaml'), 'token: old-fake-secret\n')
+    await write(join(legacy, 'skills', 'binary.dat'), Buffer.from([0, 1, 2]))
+    const dest = join(tmp, 'restore')
+    await I.fetchSnapshotFromProtocol(proto, { instanceId: 'inst', snapName: 'old' }, dest)
+    assert.equal(await fsp.readFile(join(dest, 'settings', 'settings.yaml'), 'utf8'), 'token: old-fake-secret\n')
+    assert.deepEqual(await fsp.readFile(join(dest, 'skills', 'binary.dat')), Buffer.from([0, 1, 2]))
+    await assert.rejects(I.promoteSnapshotToProtocol(proto, dest, { instanceId: 'inst', snapName: 'new', exportGuardOptions: { knownSecrets: [] } }), e => e.code === 'DSH_SYNC_EXPORT_BLOCKED')
+  } finally { await fsp.rm(tmp, { recursive: true, force: true }) }
 })
 
 // ── HTTP API：设置白名单 / 协议测试 / 状态投影 ───────────────────────────

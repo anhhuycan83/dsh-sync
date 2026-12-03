@@ -46,7 +46,7 @@ const footer = `
 // body uniformly for readability of the artifact.
 const indented = source
   .split('\n')
-  .map((line) => (line.length === 0 ? line : '    ' + line))
+  .map((line) => (line.trim().length === 0 ? '' : '    ' + line))
   .join('\n')
 
 writeFileSync(bundlePath, banner + indented + footer)

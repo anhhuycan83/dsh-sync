@@ -97,6 +97,34 @@ test('prepareConflictTree checks out the branch tip and merges main into it', as
 
 // ── finalizeConflictBranch: push → poll mergeable → squash merge → cleanup ──
 
+test('finalizeConflictBranch blocks a secret committed and then removed before push', async () => {
+  const tmp = await mkdtemp()
+  const bareRepo = join(tmp, 'remote.git')
+  const repoDir = join(tmp, 'repo')
+  try {
+    await sh(['init', '--bare', '-b', 'main', bareRepo])
+    await sh(['clone', bareRepo, repoDir])
+    await fsp.writeFile(join(repoDir, 'safe.txt'), 'safe\n')
+    await gitNoUser(['add', '-A'], repoDir)
+    await gitNoUser(['commit', '-m', 'seed'], repoDir)
+    await sh(['push', 'origin', 'HEAD:main'], repoDir)
+    await sh(['checkout', '-b', 'sync/x/1'], repoDir)
+    await sh(['push', 'origin', 'HEAD:sync/x/1'], repoDir)
+    const before = (await sh(['--git-dir', bareRepo, 'rev-parse', 'refs/heads/sync/x/1'], tmp)).trim()
+    const fakeSecret = 'conflict-test-secret-opaque-value'
+    await fsp.writeFile(join(repoDir, 'secret.txt'), `note: ${fakeSecret}\n`)
+    await gitNoUser(['add', '-A'], repoDir)
+    await gitNoUser(['commit', '-m', 'first resolution'], repoDir)
+    await fsp.rm(join(repoDir, 'secret.txt'))
+    await gitNoUser(['add', '-A'], repoDir)
+    await gitNoUser(['commit', '-m', 'remove secret'], repoDir)
+    await assert.rejects(I.finalizeConflictBranch('git', { repoUrl: bareRepo, branch: 'main' }, {
+      repoDir, branch: 'sync/x/1', state: {}, exportGuardOptions: { knownSecrets: [fakeSecret] },
+    }), error => error.code === 'DSH_SYNC_EXPORT_BLOCKED')
+    assert.equal((await sh(['--git-dir', bareRepo, 'rev-parse', 'refs/heads/sync/x/1'], tmp)).trim(), before)
+  } finally { await fsp.rm(tmp, { recursive: true, force: true }) }
+})
+
 test('finalizeConflictBranch: resolved branch pushes, PR merges, shadow advances', async () => {
   const tmp = await mkdtemp()
   const bareRepo = join(tmp, 'gitcode.com', 'o', 'r.git')
@@ -143,7 +171,7 @@ test('finalizeConflictBranch: resolved branch pushes, PR merges, shadow advances
     await gitNoUser(['add', '-A'], repoDir)
     await gitNoUser(['commit', '--no-edit'], repoDir)
 
-    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, pollGapMs: 10 })
+    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, pollGapMs: 10, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(r.merged, true)
     assert.deepEqual(calls.filter(c => c.startsWith('PUT')), ['PUT https://api.gitcode.com/api/v5/repos/o/r/pulls/7/merge'])
     // remote sync branch deleted after merge
@@ -199,7 +227,7 @@ test('finalizeConflictBranch: unresolved conflict refuses to push', async () => 
   try {
     await I.prepareConflictTree('git', eff, { repoDir, branch: 'sync/x/1' })
     // agent did NOT resolve: conflicts still in the tree
-    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state })
+    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(r.merged, false)
     assert.match(r.reason, /未解决/)
     assert.equal(restCalls, 0, 'no REST call may happen while conflicts remain')
@@ -243,7 +271,7 @@ test('finalizeConflictBranch: PR still conflicted → no merge, branch kept', as
   }
   try {
     // mergeable=false 需连续轮询到最后一拍仍是 false 才判失败（推送后 GitCode 异步重算）
-    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, pollTries: 2, pollGapMs: 10 })
+    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, pollTries: 2, pollGapMs: 10, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(r.merged, false)
     assert.match(r.reason, /mergeable=false/)
     assert.equal(state.lastSyncedCommit, undefined)

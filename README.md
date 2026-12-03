@@ -37,6 +37,12 @@
 - **残余风险提示**：「智能对齐」的本质是把待合并文件的内容交给模型做语义判断——若 `settings.yaml` 等文件内含其他机密（如模型 apiKey），这些值仍会进入模型上下文（这是语义合并功能的固有性质，无法在保留功能的前提下消除）；介意者请把 `conflictMode` 设为 `manual` 或关闭对应同步开关
 - **拉取安全**：pull 只回写本地没动过的远端变更，本地改过的内容不会被覆盖
 
+## 凭据与导出检查（0.4.15）
+
+启用 Git 设置中的安全模式后，使用 `DSH_SYNC_GIT_TOKEN` 引用宿主凭据服务或同名环境变量；安全模式不会回退读取旧的明文 token。切换时保存操作会请求清除旧设置中的明文 token；如果宿主不支持删除设置，界面会提示写回失败，旧值仍须手动清理。旧版兼容模式仍允许明文保存，不会自动迁移历史记录。
+
+推送、备份和快照导出前会检查已知凭据及常见密钥格式；恢复旧快照仍然允许，其后的外发同步会重新检查。此检查是启发式的，可能误报、漏报，也不能消除检查后文件变化的竞争；检查到的二进制、无效 UTF-8、符号链接、敏感文件名及超过限制的内容会被阻止，但源数据复制阶段可能跳过符号链接，不应据此假设所有源文件均已检查。不要将它当作安全存储或泄露证明。凭据服务的存储保护取决于宿主环境；本插件不保证其加密或文件权限，WebDAV 密码仍可能明文保存在设置中。已存在的 Git 历史和旧备份不会被自动清除；若凭据已泄露，应撤销并更换，并另行审查历史与备份。
+
 ## 安装
 
 ```bash
@@ -51,7 +57,7 @@ dsh plugin --profile web add @weibaohui/dsh-sync -w
 
 ```bash
 npm run check          # 语法检查（src + client）
-npm test               # 离线测试 82 项
+npm test               # 离线回归测试
 npm run build:client   # 改了 client/index.js 必须先重建，否则打进去的是旧界面
 npm pack               # → weibaohui-dsh-sync-<version>.tgz
 tar -tzf weibaohui-dsh-sync-0.4.8.tgz   # 应只含 src/、client/、cordis.patch.yml、package.json、README.md
@@ -133,7 +139,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
   schemastery 加载已加固：逐候选校验 `.volatile()` 是否存在，全部不可用才降级，并且**始终**打印一行警告。
 - **排障端点**：`GET /dsh-sync/api/diag` 返回 `schemaKind` / `schemasterySource` / `schemasteryError` / `descriptorVisible` / `documentPath` / `lastPersist` / `settingsFile` / `fileSettingsKeys` 等；
   `GET /dsh-sync/api/status` 的 `persist` 字段给出 `fileOk` / `fileError` / `hostOk` / `hostError`。
-- token / webdavPassword 与宿主文档一致地存放在自持文件里（明文、仅本机、`0600`），**永不回显**；置空保存即清除。
+- 旧版兼容模式的 token 与 webdavPassword 可存放在自持设置中（明文，不回显）；安全模式使用 token 引用，明文旧值须明确清除。Windows ACL 由操作系统和宿主环境决定，不能把 POSIX `0600` 描述当作 Windows 保护保证。
 - 卸载或换机时可安全删除 `~/.dsh/dsh-sync/settings.json`，插件会回到默认值。
 
 ## 托管方支持与泄露风险（0.4.5）
@@ -144,7 +150,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
   > 如果是公开仓库，上传后有密钥泄露危险：同步的 settings 组会整文件上传本机 `~/.dsh/settings.yaml`（可能含其它插件的明文密钥）。请确认该仓库是私有仓库、并接受此风险后再继续。
 
   确认后本次保存才放行（`allowUnverifiedRepo` 标记不落盘，每次保存都要重新确认）。**请务必确认仓库为私有。**
-- **非 GitCode 的功能差异**：PR 创建/合并、「AI 冲突处理」(`conflict/run`)、「清理遗留分支」(`prune-branches`) 在 GitCode 与 Gitee 上全量可用（0.4.12 起，issue #18；Gitee 走 `access_token` query 认证）；GitHub / GitLab / 自建走「只推分支」的降级路径（`prSkipped`），这些入口会返回明确错误而不是静默失败。PR 创建/合并失败不再抛错中断，返回结构化结果（`prFailed`/`mergeRejected` + `branch`/`prNumber` + 响应体里的业务原因），避免孤儿分支堆积。
+- **托管方差异**：PR 创建/合并、「AI 冲突处理」(`conflict/run`)、「清理遗留分支」(`prune-branches`) 在 GitCode 与 Gitee 上可用（Gitee 走 `access_token` query 认证）；GitHub / GitLab / 自建的普通同步直接推送配置的目标分支，不走 PR，需自行设置分支保护。快照仍推送单独分支，须手动合并。PR 创建/合并失败返回结构化结果，避免孤儿分支堆积。
 - **登录用户名按托管方**：GitHub 需要 `x-access-token`，其余用 `oauth2`（经 `DSH_SYNC_USER` 传给 askpass 助手；token 依旧只走环境变量、不进 argv）。
 
 ## 更新日志（0.4.3 → 0.4.10）
@@ -306,6 +312,7 @@ New-Item -ItemType Junction -Path $dst -Target "D:\GfKaifaApplication\dsh-sync"
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.4.15 | 0.1.7-rc.2 | Thêm chế độ tham chiếu credential, kiểm tra heuristic trước khi xuất dữ liệu, sửa đồng bộ nhánh local và bổ sung kiểm thử bảo mật. Không tự xóa bí mật đã có trong lịch sử hoặc backup. |
 | 0.4.14 | 0.1.7-rc.2 | **Tự động kích hoạt Auto-Repair Tool**: Sau mỗi lần đồng bộ kéo thay đổi mới về (`runPull` / `reconcileRemote`), plugin tự động kích hoạt ngầm `python fix-dsh-agy.py` từ thư mục skills. Giúp các máy tính khác tự động cập nhật dependency (pnpm install), tự động sửa model Hydrogen và vá workspace ngay khi nhận thay đổi từ remote mà không cần chạy tay. |
 | 0.4.13 | 0.1.7-rc.2 | **Tự động hóa đồng bộ GitHub & Đa máy**: (1) GitHub / generic git trực tiếp đẩy & gộp vào main (tự động fetch/merge khi có commit mới), không tạo nhánh sync rác và không phụ thuộc PR REST API; (2) Tự động quét và sinh title cache session (`session_projcache`) ngay khi khởi động và sau mỗi lần sync; (3) Tự động phát hiện và tạo các thư mục dự án/workspace bị thiếu trên máy cục bộ (`mkdirSync(cwd)`); (4) Tự động liên kết các session từ máy khác vào `workspace.json` (chuẩn hóa `default-workspace` và dự án tương ứng); (5) Tắt `credential.helper` trên Windows ngăn chặn triệt để popup Windows Git Credential Manager làm treo tiến trình đồng bộ ngầm. |
 | 0.4.12 | 0.1.7-rc.2 | 修复 issue #18：Gitee 远端 PR 从不创建（`parseRepoUrl` 只认 gitcode.com → 永远走 `prSkipped`，孤儿分支堆积）。provider 抽象层：`PROVIDER_API_BASE`/`providerSupportsPr`/`providerRequest`（Gitee 走 `access_token` query——`PRIVATE-TOKEN` 头实测 401；GitCode 逐字保留），`parseRepoUrl` 多平台化（返回 `{provider, owner, repo}`；保留路径子串回退，GitHub/GitLab/自建仍 null 与旧行为一致）；PR 创建/合并、`conflict/run`（AI 冲突处理）、`prune-branches` 对 Gitee 全量可用；PR 创建/合并失败不再 `throw`（孤儿分支堆积根因），返回结构化结果（`prFailed`/`mergeRejected` + `branch`/`prNumber`）并带上响应体里的业务原因（Gitee 405「此 Pull Request 未通过设置的审查」）；`finalizeConflictBranch` 无 PR 面时不再谎报 `merged:true`；`createPullRequest` 支持 `prune_source_branch` 透传；前端 tokenLabel/提示文案去 GitCode 硬编码、地址占位符跟随托管方；离线测试 94 项（新增 gitee 适配 7 项） |

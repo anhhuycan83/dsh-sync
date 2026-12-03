@@ -18,7 +18,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import fsp from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 
@@ -30,6 +30,8 @@ const sh = (args, cwd) => new Promise((res, rej) => {
 })
 const gitNoUser = (args, cwd) => sh(['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], cwd)
 const mkdtemp = async () => fsp.mkdtemp(join(tmpdir(), 'dshsync-gitee-'))
+// Keep the remote local while giving parseRepoUrl the slash-separated provider path it expects.
+const asRepoUrl = (p) => p.split(sep).join('/')
 const mk = (obj, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(obj), json: async () => obj })
 
 // ── 1. parseRepoUrl 多平台 ──
@@ -132,11 +134,11 @@ test('runPush: gitee 远端真实走 分支→PR→合并，REST 走 access_toke
       if (/\/pulls\/6\/merge(\?|$)/.test(u) && method === 'PUT') return mk({}, 200)
       return mk({ message: 'unmocked ' + u }, 404)
     }
-    const eff = { repoUrl: join(tmp, 'gitee.com', 'o', 'r.git'), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
+    const eff = { repoUrl: asRepoUrl(bareRepo), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
     const state = { instanceId: 'testhost-gitee1' }
     const result = await I.runPush('git', eff, {
       repoDir, instanceId: state.instanceId, state,
-      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp),
+      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp), exportGuardOptions: { knownSecrets: [] },
     })
     // PR 真的创建了、合并了（修复前：prSkipped:true，远端永不出现 PR）
     assert.equal(result.pushed, true)
@@ -165,7 +167,7 @@ test('runPush: 合并被拒（Gitee 405 业务拒绝）不 throw，结构化返�
   const tmp = await mkdtemp()
   const orig = globalThis.fetch
   try {
-    const { repoDir } = await setupGiteeLikeRepo(tmp)
+    const { bareRepo, repoDir } = await setupGiteeLikeRepo(tmp)
     await fsp.mkdir(join(tmp, 'live', 'skills'), { recursive: true })
     await fsp.writeFile(join(tmp, 'live', 'skills', 'SKILL.md'), '# x\n')
     globalThis.fetch = async (url, init = {}) => {
@@ -176,12 +178,12 @@ test('runPush: 合并被拒（Gitee 405 业务拒绝）不 throw，结构化返�
       if (/\/pulls\/8\/merge(\?|$)/.test(u) && method === 'PUT') return mk({ message: '此 Pull Request 未通过设置的审查' }, 405)
       return mk({ message: 'unmocked ' + u }, 404)
     }
-    const eff = { repoUrl: join(tmp, 'gitee.com', 'o', 'r.git'), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
+    const eff = { repoUrl: asRepoUrl(bareRepo), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
     const state = { instanceId: 'testhost-gitee2' }
     // 修复前这里 throw「合并 PR 失败（HTTP 405）」，state 丢分支名 → 孤儿分支堆积
     const result = await I.runPush('git', eff, {
       repoDir, instanceId: state.instanceId, state,
-      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp),
+      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp), exportGuardOptions: { knownSecrets: [] },
     })
     assert.equal(result.pushed, true)
     assert.equal(result.mergeRejected, true)
@@ -199,7 +201,7 @@ test('runPush: 创建 PR 失败不 throw，返回 prFailed + 分支名', async (
   const tmp = await mkdtemp()
   const orig = globalThis.fetch
   try {
-    const { repoDir } = await setupGiteeLikeRepo(tmp)
+    const { bareRepo, repoDir } = await setupGiteeLikeRepo(tmp)
     await fsp.mkdir(join(tmp, 'live', 'skills'), { recursive: true })
     await fsp.writeFile(join(tmp, 'live', 'skills', 'SKILL.md'), '# x\n')
     globalThis.fetch = async (url, init = {}) => {
@@ -207,11 +209,11 @@ test('runPush: 创建 PR 失败不 throw，返回 prFailed + 分支名', async (
       if (/\/pulls(\?|$)/.test(u) && method === 'POST') return mk({ message: '目标分支被保护' }, 400)
       return mk({ message: 'unmocked ' + u }, 404)
     }
-    const eff = { repoUrl: join(tmp, 'gitee.com', 'o', 'r.git'), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
+    const eff = { repoUrl: asRepoUrl(bareRepo), branch: 'main', gitBinary: 'git', syncSkills: true, syncSessions: false, syncSettings: false, syncPlugins: false, token: 'tok' }
     const state = { instanceId: 'testhost-gitee3' }
     const result = await I.runPush('git', eff, {
       repoDir, instanceId: state.instanceId, state,
-      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp),
+      logger: { warn: () => {} }, roots: giteeLiveRoots(tmp), exportGuardOptions: { knownSecrets: [] },
     })
     assert.equal(result.pushed, true, '分支已推送是事实')
     assert.equal(result.prFailed, true)
@@ -255,7 +257,7 @@ test('finalizeConflictBranch: 无 PR 支持的远端返回 merged:false + prSkip
     const state = {}
     // 修复前：这里返回 { merged: true, prSkipped: true } —— UI 显示「已合并」
     // 而远端 main 纹丝不动（issue#18 第三处、也是最严重的一处）
-    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state })
+    const r = await I.finalizeConflictBranch('git', eff, { repoDir, branch: 'sync/x/1', prNumber: 7, state, exportGuardOptions: { knownSecrets: [] } })
     assert.equal(r.merged, false, '不能再谎报 merged:true')
     assert.equal(r.prSkipped, true)
     assert.equal(r.branch, 'sync/x/1')
